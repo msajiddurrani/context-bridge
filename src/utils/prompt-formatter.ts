@@ -1,4 +1,4 @@
-﻿import type {
+import type {
   InjectionMode,
   MessageTurn,
   PlatformId,
@@ -86,6 +86,7 @@ export function isGenericFillerText(text: string): boolean {
     lower === "active discussion" ||
     lower === "chatgpt conversation" ||
     lower === "claude conversation" ||
+    lower === "gemini conversation" ||
     lower === "new chat" ||
     lower === "new conversation" ||
     lower === "untitled" ||
@@ -589,7 +590,9 @@ export function formatMarkdownHandoverExport(
   const age = formatCompactAge(context.updatedAt || context.createdAt)
   const goal = context.stateMemory?.objective || context.chatTitle || "Technical session"
   const turns = context.turns || []
-  const codeBlocks = context.rawCodeBlocks || context.stateMemory?.criticalSnippets || []
+  const codeBlocks = context.rawCodeBlocks?.length
+    ? context.rawCodeBlocks
+    : context.stateMemory?.criticalSnippets || []
   const outline = generateThreadOutline(turns, goal)
 
   const sections: string[] = [

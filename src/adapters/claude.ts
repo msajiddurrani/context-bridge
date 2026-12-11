@@ -7,7 +7,7 @@ import type {
   VerbatimCodeBlock
 } from "../types"
 import { safeInsertText } from "../utils/dom-insert"
-import { deduplicateCodeBlocks } from "../utils/local-mode"
+import { buildStableTurnFallbackId, deduplicateCodeBlocks } from "../utils/local-mode"
 import { extractStructuredMessageText } from "../utils/text-extractor"
 import {
   formatMarkdownPrompt,
@@ -109,7 +109,7 @@ export class ClaudeAdapter implements PlatformAdapter {
     )
     // Collect outer wrappers that have NO inner [data-testid="assistant-message"] child
     // and are not already captured in innerAssistantNodes
-    const outerOnlyAssistantNodes = Array.from(
+    const rawOuterCandidates = Array.from(
       doc.querySelectorAll<HTMLElement>(
         'div[data-message-author-slug="claude"], div[class*="font-claude-message"]'
       )
@@ -117,6 +117,9 @@ export class ClaudeAdapter implements PlatformAdapter {
       (outer) =>
         !innerAssistantNodes.includes(outer) &&
         !outer.querySelector('[data-testid="assistant-message"]')
+    )
+    const outerOnlyAssistantNodes = rawOuterCandidates.filter(
+      (outer) => !rawOuterCandidates.some((other) => other !== outer && other.contains(outer))
     )
 
     const assistantNodes = [...innerAssistantNodes, ...outerOnlyAssistantNodes]
@@ -238,18 +241,17 @@ export class ClaudeAdapter implements PlatformAdapter {
           item.node.querySelector?.("[data-message-id]")?.getAttribute("data-message-id")
 
         let turnId = domMsgId
+        const idSourceAttr = domMsgId ? "data-message-id" : "chat-scoped-fallback"
         if (!turnId) {
-          // F4: Deterministic chat-scoped fallback: <chatId>:<role>:<textHash>:<occurrence>
-          let hash = 0
-          for (let i = 0; i < cleanedText.length; i++) {
-            hash = (hash << 5) - hash + cleanedText.charCodeAt(i)
-            hash |= 0
-          }
-          const hashStr = Math.abs(hash).toString(36)
-          const occKey = `${item.role}:${hashStr}`
-          const occ = seenHashCount.get(occKey) || 0
-          seenHashCount.set(occKey, occ + 1)
-          turnId = `${urlChatId || "claude-chat"}:${item.role}:${hashStr}:${occ}`
+          const prevAnchor = turns.length > 0 ? (turns[turns.length - 1].text || "") : ""
+          const curContent = cleanedText || dedupedCode.map((c) => c.code.slice(0, 80)).join("\n")
+          turnId = buildStableTurnFallbackId(
+            urlChatId || "claude-chat",
+            item.role,
+            curContent,
+            prevAnchor,
+            seenHashCount
+          )
         }
 
         // Deduplicate by message id and by text hash
@@ -273,7 +275,8 @@ export class ClaudeAdapter implements PlatformAdapter {
           codeBlocks: dedupedCode,
           attachments: turnAttachments.length > 0 ? turnAttachments : undefined,
           timestamp: Date.now(),
-          chatId: urlChatId || ""
+          chatId: urlChatId || "",
+          idSourceAttr
         })
       }
     })

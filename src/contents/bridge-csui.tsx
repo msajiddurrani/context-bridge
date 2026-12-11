@@ -26,7 +26,11 @@ import {
 import { createSecureWindowMessageHandler, type InterceptedPayloadEvent } from "../utils/security-listener"
 import { parseInterceptedPayload, type InterceptedPayloadParseResult } from "../utils/network-interceptor"
 import { buildInjectedPrompt } from "../utils/prompt-preview"
-import { captureCompleteConversation } from "../utils/instant-capture"
+import {
+  captureCompleteConversation,
+  captureFullHistoryWithScrollSweep,
+  findScrollableChatContainer
+} from "../utils/instant-capture"
 import {
   registerQuickInjectHandler,
   getRegisteredQuickInjectHandler,
@@ -45,22 +49,68 @@ export function isInvestigatorHost(hostname: string): boolean {
 /**
  * Requirement 7: Guards chrome.runtime.sendMessage against "Extension context invalidated".
  */
-export function safeSendMessage<T = any>(message: any, callback?: (response: T) => void): void {
-  if (isContextInvalidated()) return
+export function safeSendMessage<T = any>(
+  message: any,
+  callback?: (response: T) => void,
+  onError?: (errMsg: string) => void
+): void {
+  if (isContextInvalidated()) {
+    onError?.("Extension context invalidated")
+    return
+  }
   try {
-    if (typeof chrome === "undefined" || !chrome.runtime?.id) return
+    if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+      onError?.("Chrome runtime unavailable")
+      return
+    }
     chrome.runtime.sendMessage(message, (res) => {
       const err = chrome.runtime?.lastError
       if (err) {
-        if (isContextInvalidated(err)) return
+        if (isContextInvalidated(err)) {
+          onError?.("Extension context invalidated")
+          return
+        }
         console.debug("[ContextBridge SafeSend] runtime error:", err.message)
+        onError?.(err.message || "Runtime error")
         return
       }
       callback?.(res)
     })
   } catch (err: any) {
-    if (isContextInvalidated(err)) return
+    if (isContextInvalidated(err)) {
+      onError?.("Extension context invalidated")
+      return
+    }
     console.debug("[ContextBridge SafeSend] exception:", err?.message)
+    onError?.(err?.message || "Exception")
+  }
+}
+
+function readValidatedCacheForChat(
+  expectedPlatform: PlatformId,
+  expectedChatId: string
+): InterceptedPayloadParseResult | null {
+  if (!expectedChatId || isGenericOrNewChatId(expectedChatId)) return null
+  try {
+    const cacheEl = document.getElementById("__cb_intercepted_cache")
+    if (!cacheEl || !cacheEl.textContent) return null
+    const attrChatId = cacheEl.getAttribute("data-chat-id") || ""
+    if (attrChatId && attrChatId !== expectedChatId) return null
+
+    const detail = JSON.parse(cacheEl.textContent)
+    if (detail?.chatId && detail.chatId !== expectedChatId) return null
+
+    const pl = detail.payload || detail
+    const plat = (detail.platform || cacheEl.getAttribute("data-platform") || expectedPlatform) as PlatformId
+    if (plat !== expectedPlatform) return null
+
+    const parsed = parseInterceptedPayload(pl, plat, expectedChatId)
+    if (!parsed.success || parsed.turns.length === 0) return null
+    if (!parsed.chatId || parsed.chatId !== expectedChatId) return null
+
+    return parsed
+  } catch {
+    return null
   }
 }
 
@@ -231,9 +281,13 @@ if (typeof window !== "undefined") {
 // Top-level message listener (Directive 2 & Requirement 7).
 // Runs immediately on script evaluation across ALL 6 supported platforms.
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (isContextInvalidated()) {
       sendResponse({ success: false, error: "EXTENSION_CONTEXT_INVALIDATED" })
+      return false
+    }
+    if (sender?.id && sender.id !== chrome.runtime.id) {
+      sendResponse({ success: false, error: "UNAUTHORIZED_SENDER" })
       return false
     }
 
@@ -245,6 +299,16 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         .catch((err) => {
           sendResponse({ success: false, error: err?.message || "Quick inject failed" })
         })
+      return true
+    }
+
+    if (msg?.type === "REQUEST_FULL_SWEEP") {
+      try {
+        window.dispatchEvent(new CustomEvent("contextbridge:trigger_full_sweep"))
+        sendResponse({ success: true })
+      } catch (err: any) {
+        sendResponse({ success: false, error: err?.message || "Failed to trigger full sweep" })
+      }
       return true
     }
 
@@ -472,6 +536,11 @@ function ActiveBridgeOverlay() {
   const hasAutoSyncedRef = useRef<string>("")
   const syncedTurnCountsRef = useRef<Record<string, number>>({})
   const runObserverCheckRef = useRef<() => void>(() => {})
+  const contextsRef = useRef<StoredContext[]>([])
+  const settingsRef = useRef<ProviderSettings | null>(null)
+  const interceptedFullChatIdsRef = useRef<Record<string, number>>({})
+  const autoSweptChatIdsRef = useRef<Set<string>>(new Set())
+  const isAutoSweepingRef = useRef<boolean>(false)
 
   // Ephemeral injection confirmation state (Directive 1 & 2: resets automatically, never leaks across /new)
   const [ephemeralInjected, setEphemeralInjected] = useState<{
@@ -493,11 +562,27 @@ function ActiveBridgeOverlay() {
   const idleTimerRef = useRef<NodeJS.Timeout | null>(null)
   const retryCountRef = useRef<number>(0)
 
-  // Part B: History Import states
+  // Part B: History Import & Sweep Loader states
   const [isImporting, setIsImporting] = useState<boolean>(false)
   const [importCount, setImportCount] = useState<number>(0)
   const cancelCollectorRef = useRef<boolean>(false)
   const hasAutoImportedRef = useRef<string>("")
+  const cancelledSweepChatIdsRef = useRef<Set<string>>(new Set())
+  const sweepTokenRef = useRef<number>(0)
+  const [sweepProgress, setSweepProgress] = useState<{
+    active: boolean
+    turnsCount: number
+    percent: number
+    phase: "scanning" | "loading" | "finalizing" | "saving" | "done" | "partial"
+  } | null>(null)
+  const sweepDoneTimerRef = useRef<NodeJS.Timeout | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (sweepDoneTimerRef.current) clearTimeout(sweepDoneTimerRef.current)
+      if (ephemeralTimerRef.current) clearTimeout(ephemeralTimerRef.current)
+    }
+  }, [])
 
   // Stage 4: Rate limit & capacity detection state
   const [rateLimitInfo, setRateLimitInfo] = useState<{
@@ -560,6 +645,12 @@ function ActiveBridgeOverlay() {
         lastHashRef.current = "" // Discard all previous in-memory state
         hasAutoSyncedRef.current = "" // Reset history auto-sync for new chat
         hasAutoImportedRef.current = "" // Reset history auto-import for new chat
+        cancelCollectorRef.current = true
+        if (sweepDoneTimerRef.current) {
+          clearTimeout(sweepDoneTimerRef.current)
+          sweepDoneTimerRef.current = null
+        }
+        setSweepProgress(null)
         retryCountRef.current = 0
         setCurrentUrl(href)
 
@@ -570,26 +661,41 @@ function ActiveBridgeOverlay() {
       }
     }
 
-        const handleConversationIntercepted = (data: InterceptedPayloadEvent) => {
+    const handleConversationIntercepted = (data: InterceptedPayloadEvent) => {
       if (isContextInvalidated()) return
       if (!data || !data.payload) return
 
       const href = window.location.href
       const matched = getAdapterForUrl(href)
       const currentChatId = matched?.getChatId(href, document) || ""
+      if (!currentChatId || isGenericOrNewChatId(currentChatId)) return
+
+      // Validate source chatId from event and URL before parsing
+      if (data.chatId && data.chatId !== currentChatId) {
+        return
+      }
+      if (data.url && matched) {
+        const eventUrlChatId = matched.getChatId(data.url, document)
+        if (eventUrlChatId && eventUrlChatId !== currentChatId) {
+          return
+        }
+      }
 
       const parseResult = parseInterceptedPayload(data.payload, data.platform, currentChatId)
       if (!parseResult.success || parseResult.turns.length === 0) return
 
-      const targetChatId = parseResult.chatId || currentChatId
-      if (!targetChatId || isGenericOrNewChatId(targetChatId)) return
-      if (!currentChatId || isGenericOrNewChatId(currentChatId)) return
-      if (targetChatId !== currentChatId) {
+      const targetChatId = parseResult.chatId
+      if (!targetChatId || isGenericOrNewChatId(targetChatId) || targetChatId !== currentChatId) {
         console.debug(
-          `[ContextBridge] Skipped background chat ${targetChatId} (active: ${currentChatId})`
+          `[ContextBridge] Skipped mismatched intercepted chat ${targetChatId || "none"} (active: ${currentChatId})`
         )
-        return;
+        return
       }
+
+      interceptedFullChatIdsRef.current[targetChatId] = Math.max(
+        interceptedFullChatIdsRef.current[targetChatId] || 0,
+        parseResult.turns.length
+      )
 
       const allCodeBlocks = parseResult.turns.flatMap((t) => t.codeBlocks || [])
       const rawTranscript = parseResult.turns
@@ -622,59 +728,51 @@ function ActiveBridgeOverlay() {
       handleConversationIntercepted
     )
 
-    const onCustomConv = (e: any) => {
-      if (e?.detail) {
-        handleConversationIntercepted(e.detail)
-      }
-    }
-
     handleUrlChange()
 
-    window.addEventListener("contextbridge:navigation", handleUrlChange)
-    window.addEventListener("contextbridge:conversation", onCustomConv)
     const onDataReady = () => {
       try {
+        const href = window.location.href
+        const matched = getAdapterForUrl(href)
+        const currentChatId = matched?.getChatId(href, document) || ""
+        if (!currentChatId || isGenericOrNewChatId(currentChatId)) return
+
         const cacheEl = document.getElementById("__cb_intercepted_cache")
         if (cacheEl && cacheEl.textContent) {
+          const attrChatId = cacheEl.getAttribute("data-chat-id") || ""
+          if (attrChatId && attrChatId !== currentChatId) return
+
           const detail = JSON.parse(cacheEl.textContent)
+          if (detail?.chatId && detail.chatId !== currentChatId) return
           const pl = detail.payload || detail
-          const plat = detail.platform || (cacheEl.getAttribute("data-platform") as any) || "chatgpt"
+          const plat = detail.platform || (cacheEl.getAttribute("data-platform") as any) || matched?.id || "chatgpt"
           handleConversationIntercepted({
             platform: plat,
-            url: window.location.href,
+            chatId: detail?.chatId || attrChatId || currentChatId,
+            url: typeof detail?.url === "string" ? detail.url : href,
             payload: pl,
             timestamp: Date.now()
           })
         }
       } catch {}
     }
+
     document.addEventListener("contextbridge:data_ready", onDataReady)
     window.addEventListener("message", secureOnWindowMessage)
     window.addEventListener("popstate", handleUrlChange)
     window.addEventListener("hashchange", handleUrlChange)
 
-    try {
-      const cacheEl = document.getElementById("__cb_intercepted_cache")
-      if (cacheEl && cacheEl.textContent) {
-        const detail = JSON.parse(cacheEl.textContent)
-        const pl = detail.payload || detail
-        const plat = detail.platform || (cacheEl.getAttribute("data-platform") as any) || "chatgpt"
-        handleConversationIntercepted({
-          platform: plat,
-          url: window.location.href,
-          payload: pl,
-          timestamp: Date.now()
-        })
-      }
-    } catch {}
+    onDataReady()
 
     try {
+      const origin = window.location?.origin
+      const targetOrigin = origin && origin !== "null" ? origin : "*"
       window.postMessage(
         {
           source: "contextbridge-isolated",
           type: "CONTEXTBRIDGE_REQUEST_LATEST_PAYLOAD"
         },
-        "*"
+        targetOrigin
       )
     } catch {}
 
@@ -682,8 +780,6 @@ function ActiveBridgeOverlay() {
     const navInterval = setInterval(handleUrlChange, 500)
 
     return () => {
-      window.removeEventListener("contextbridge:navigation", handleUrlChange)
-      window.removeEventListener("contextbridge:conversation", onCustomConv)
       document.removeEventListener("contextbridge:data_ready", onDataReady)
       window.removeEventListener("message", secureOnWindowMessage)
       window.removeEventListener("popstate", handleUrlChange)
@@ -697,11 +793,15 @@ function ActiveBridgeOverlay() {
     if (isContextInvalidated()) return
     try {
       const all = await getStoredContexts()
+      contextsRef.current = all
       setContexts(all)
       const records = await getInjectedRecords()
       setInjectedRecords(records)
       const cfg = await getSettings().catch(() => null)
-      if (cfg) setSettings(cfg)
+      if (cfg) {
+        settingsRef.current = cfg
+        setSettings(cfg)
+      }
     } catch (err: any) {
       if (isContextInvalidated(err)) return
     }
@@ -743,7 +843,8 @@ function ActiveBridgeOverlay() {
     let isCleanedUp = false
 
     const runObserverCheck = () => {
-      if (isCleanedUp || !adapter || settings?.extensionEnabled === false) return
+      if (isCleanedUp || !adapter || settingsRef.current?.extensionEnabled === false) return
+      if (isAutoSweepingRef.current) return
       runObserverCheckRef.current = runObserverCheck
       const currentChatId = adapter.getChatId(window.location.href, document)
       const currentTitle = adapter.getChatTitle(document)
@@ -761,20 +862,9 @@ function ActiveBridgeOverlay() {
       const emptyCheck = adapter.isNewOrEmptyChat(document)
       setIsNewChat(emptyCheck)
 
-      // Resolve chat ID:
-      // 1. From URL if permalink is present
-      // 2. From DOM platform attributes if on root / or /new
-      // 3. From stable prompt-derived hash if substantive turns exist on root / or /new
-      let resolvedChatId = currentChatId
-      if (!resolvedChatId || isGenericOrNewChatId(resolvedChatId)) {
-        const domConvEl = document.querySelector<HTMLElement>("[data-chatgpt-selection-conversation-id]")
-        const domConvId = domConvEl?.getAttribute("data-chatgpt-selection-conversation-id")?.trim()
-        if (domConvId && !isGenericOrNewChatId(domConvId)) {
-          resolvedChatId = domConvId
-        } else {
-          resolvedChatId = ""
-        }
-      }
+      // Resolve chat ID strictly from URL permalink (Working Rule 5)
+      const resolvedChatId =
+        currentChatId && !isGenericOrNewChatId(currentChatId) ? currentChatId : ""
 
       // On chat ID change, reset in-memory state
       if (resolvedChatId !== currentChatIdRef.current) {
@@ -783,28 +873,20 @@ function ActiveBridgeOverlay() {
         retryCountRef.current = 0
       }
 
-      // The only allowed merge is for virtualised long chats: add earlier turns already stored for SAME chatKey
+      // Merge virtualised long chat turns only with validated cache / stored history for the exact same chatKey
       let turns = rawTurns
       const currentChatKey = `${adapter.id}:${resolvedChatId}`
-      if (resolvedChatId && !isGenericOrNewChatId(resolvedChatId)) {
-        try {
-          const cacheEl = document.getElementById("__cb_intercepted_cache")
-          if (cacheEl && cacheEl.textContent) {
-            const detail = JSON.parse(cacheEl.textContent)
-            const pl = detail.payload || detail
-            const plat = detail.platform || adapter.id
-            const parsed = parseInterceptedPayload(pl, plat, resolvedChatId)
-            if (
-              parsed.success &&
-              parsed.turns.length > 0 &&
-              (!parsed.chatId || parsed.chatId === resolvedChatId)
-            ) {
-              turns = mergeTurnsForSameChat(parsed.turns, turns)
-            }
-          }
-        } catch {}
+      if (resolvedChatId) {
+        const parsedCache = readValidatedCacheForChat(adapter.id, resolvedChatId)
+        if (parsedCache) {
+          interceptedFullChatIdsRef.current[resolvedChatId] = Math.max(
+            interceptedFullChatIdsRef.current[resolvedChatId] || 0,
+            parsedCache.turns.length
+          )
+          turns = mergeTurnsForSameChat(parsedCache.turns, turns)
+        }
 
-        const storedSameChat = contexts.find((c) => c.id === currentChatKey)
+        const storedSameChat = contextsRef.current.find((c) => c.id === currentChatKey)
         if (storedSameChat?.turns && storedSameChat.turns.length > 0) {
           turns = mergeTurnsForSameChat(storedSameChat.turns, turns)
         }
@@ -1197,108 +1279,286 @@ function ActiveBridgeOverlay() {
     }
   }, [primaryContext, eligibleContexts, adapter, densityMode, settings])
 
-  const handleImportFullChat = async () => {
-    if (!adapter || isImporting || !canImport) return
-    setIsImporting(true)
-    setImportCount(0)
-    setStatusMessage("Capturing complete conversation...")
+  const showSweepDoneBriefly = (
+    turnsCount: number,
+    completeness: "complete" | "partial" | "viewport_only" = "complete"
+  ) => {
+    if (sweepDoneTimerRef.current) clearTimeout(sweepDoneTimerRef.current)
+    setSweepProgress({
+      active: false,
+      turnsCount,
+      percent: 100,
+      phase: completeness === "complete" ? "done" : "partial"
+    })
+    sweepDoneTimerRef.current = setTimeout(() => {
+      setSweepProgress(null)
+      sweepDoneTimerRef.current = null
+    }, 2500)
+  }
 
-    try {
-            const existing = contexts.find((c) => c.chatId === currentChatId)
-      let storedTurns = existing?.turns || []
-      let storedCodeBlocks = existing?.rawCodeBlocks || []
+  const executeScrollSweepAndSave = async (opts: {
+    targetChatId: string
+    stepDelayMs: number
+    isAbortedCheck: () => boolean
+    updateManualStatus?: boolean
+  }) => {
+    if (!adapter) return
+    const { targetChatId, stepDelayMs, isAbortedCheck, updateManualStatus } = opts
+    const sweepToken = ++sweepTokenRef.current
+    const isStale = () =>
+      isAbortedCheck() ||
+      sweepTokenRef.current !== sweepToken ||
+      currentChatIdRef.current !== targetChatId
 
-      try {
-        const cacheEl = document.getElementById("__cb_intercepted_cache")
-        if (cacheEl && cacheEl.textContent) {
-          const detail = JSON.parse(cacheEl.textContent)
-          const pl = detail.payload || detail
-          const plat = detail.platform || adapter.id
-          const parsed = parseInterceptedPayload(pl, plat, currentChatId)
-          if (parsed.success && parsed.turns.length > storedTurns.length && (!parsed.chatId || parsed.chatId === currentChatId)) {
-            storedTurns = parsed.turns
-            storedCodeBlocks = parsed.turns.flatMap((t) => t.codeBlocks || [])
-          }
-        }
-      } catch {}
+    const existing = contextsRef.current.find(
+      (c) => c.chatId === targetChatId && c.sourcePlatform === adapter.id
+    )
+    let storedTurns = existing?.turns || []
+    let storedCodeBlocks: VerbatimCodeBlock[] = existing?.rawCodeBlocks || []
 
-      const result = captureCompleteConversation({
-        adapter,
-        doc: document,
-        chatId: currentChatId,
-        chatTitle: adapter.getChatTitle(document),
-        sourceUrl: window.location.href,
-        storedTurns,
-        storedCodeBlocks
-      })
+    const cached = readValidatedCacheForChat(adapter.id, targetChatId)
+    if (cached && cached.turns.length > 0) {
+      storedTurns = mergeTurnsForSameChat(storedTurns, cached.turns)
+      const cachedBlocks = cached.turns.flatMap((t) => t.codeBlocks || [])
+      if (cachedBlocks.length > storedCodeBlocks.length) {
+        storedCodeBlocks = cachedBlocks
+      }
+    }
 
-      if (!result.success || result.turns.length === 0) {
+    if (sweepDoneTimerRef.current) {
+      clearTimeout(sweepDoneTimerRef.current)
+      sweepDoneTimerRef.current = null
+    }
+    setSweepProgress({
+      active: true,
+      turnsCount: storedTurns.length,
+      percent: 5,
+      phase: "scanning"
+    })
+
+    const result = await captureFullHistoryWithScrollSweep({
+      adapter,
+      doc: document,
+      chatId: targetChatId,
+      chatTitle: adapter.getChatTitle(document),
+      sourceUrl: window.location.href,
+      storedTurns,
+      storedCodeBlocks,
+      stepDelayMs,
+      isAborted: isStale,
+      isNavigationAborted: () => currentChatIdRef.current !== targetChatId,
+      onProgress: (count, percent, phase) => {
+        if (isStale()) return
+        setImportCount(count)
+        setSweepProgress({
+          active: true,
+          turnsCount: count,
+          percent: typeof percent === "number" ? percent : 50,
+          phase: phase || "scanning"
+        })
+      }
+    })
+
+    if (isStale()) {
+      if (sweepTokenRef.current === sweepToken) {
+        setSweepProgress(null)
+      }
+      if (updateManualStatus) {
+        setIsImporting(false)
+        setStatusMessage("")
+      }
+      return
+    }
+
+    if (!result.success || result.turns.length === 0) {
+      setSweepProgress(null)
+      if (updateManualStatus) {
         setStatusMessage("No conversation messages found to capture.")
         setTimeout(() => setStatusMessage(""), 3000)
         setIsImporting(false)
-        return
       }
+      return
+    }
 
-      setImportCount(result.turns.length)
+    if (result.completeness === "complete") {
+      autoSweptChatIdsRef.current.add(targetChatId)
+    }
+    setImportCount(result.turns.length)
+    setSweepProgress({
+      active: true,
+      turnsCount: result.turns.length,
+      percent: 100,
+      phase: "saving"
+    })
 
-      safeSendMessage(
-        {
-          type: "CAPTURE_COMPLETE_CONVERSATION",
-          payload: {
-            sourcePlatform: adapter.id,
-            chatId: currentChatId,
-            chatTitle: result.chatTitle,
-            sourceUrl: result.sourceUrl,
-            rawTranscript: result.rawTranscript,
-            rawCodeBlocks: result.codeBlocks,
-            turns: result.turns,
-            completeness: result.completeness,
-            missingHistoryInfo: result.missingHistoryInfo,
-            isImported: true
-          }
-        },
-        (res: any) => {
-          setIsImporting(false)
-          if (res?.success) {
+    safeSendMessage(
+      {
+        type: "CAPTURE_COMPLETE_CONVERSATION",
+        payload: {
+          sourcePlatform: adapter.id,
+          chatId: targetChatId,
+          chatTitle: result.chatTitle,
+          sourceUrl: result.sourceUrl,
+          rawTranscript: result.rawTranscript,
+          rawCodeBlocks: result.codeBlocks,
+          turns: result.turns,
+          completeness: result.completeness,
+          missingHistoryInfo: result.missingHistoryInfo,
+          isImported: true
+        }
+      },
+      (res: any) => {
+        if (updateManualStatus) setIsImporting(false)
+        if (sweepTokenRef.current !== sweepToken || currentChatIdRef.current !== targetChatId) {
+          return
+        }
+        if (res?.success) {
+          showSweepDoneBriefly(result.turns.length, result.completeness)
+          refreshContexts()
+          if (updateManualStatus) {
             const completenessLabel =
-              result.completeness === "complete"
-                ? "complete"
-                : "active view"
-            setStatusMessage(`Captured ${result.turns.length} messages instantly (${completenessLabel})`)
-            refreshContexts()
+              result.completeness === "complete" ? "complete" : "partial"
+            setStatusMessage(`Captured ${result.turns.length} messages (${completenessLabel})`)
             setTimeout(() => setStatusMessage(""), 4000)
-          } else {
+          }
+        } else {
+          setSweepProgress(null)
+          if (updateManualStatus) {
             setStatusMessage(`Capture failed: ${res?.error || "unknown"}`)
             setTimeout(() => setStatusMessage(""), 4000)
           }
         }
-      )
+      },
+      (errMsg) => {
+        if (updateManualStatus) setIsImporting(false)
+        if (sweepTokenRef.current === sweepToken) {
+          setSweepProgress(null)
+        }
+        if (updateManualStatus) {
+          setStatusMessage(`Capture failed: ${errMsg}`)
+          setTimeout(() => setStatusMessage(""), 4000)
+        }
+      }
+    )
+  }
+
+  const handleImportFullChat = async () => {
+    if (!adapter || isImporting || isAutoSweepingRef.current || !canImport) return
+    const targetChatId = currentChatId
+    cancelledSweepChatIdsRef.current.delete(targetChatId)
+    setIsImporting(true)
+    setImportCount(0)
+    setStatusMessage("Capturing complete conversation...")
+    cancelCollectorRef.current = false
+    isAutoSweepingRef.current = true
+
+    try {
+      await executeScrollSweepAndSave({
+        targetChatId,
+        stepDelayMs: 140,
+        isAbortedCheck: () => cancelCollectorRef.current || currentChatIdRef.current !== targetChatId,
+        updateManualStatus: true
+      })
     } catch (err: any) {
+      setSweepProgress(null)
       setIsImporting(false)
       setStatusMessage(`Capture failed: ${err?.message || String(err)}`)
       setTimeout(() => setStatusMessage(""), 4000)
+    } finally {
+      isAutoSweepingRef.current = false
     }
   }
 
-  // Auto-import trigger when autoImport setting is enabled (Part B)
+  const handleImportFullChatRef = useRef<() => void>(() => {})
+  handleImportFullChatRef.current = handleImportFullChat
+
   useEffect(() => {
-    if (
-      settings?.autoImport &&
-      canImport &&
-      currentChatId &&
-      hasAutoImportedRef.current !== currentChatId &&
-      !isImporting
-    ) {
-      hasAutoImportedRef.current = currentChatId
-      const alreadyImported = contexts.some(
-        (c) => c.chatId === currentChatId && (c.isImported || c.stateMemory?.metadata?.imported)
-      )
-      if (!alreadyImported) {
-        console.debug(`[ContextBridge] Auto-importing full history for chat: ${currentChatId}`)
-        handleImportFullChat()
+    const onTriggerSweep = () => {
+      handleImportFullChatRef.current()
+    }
+    window.addEventListener("contextbridge:trigger_full_sweep", onTriggerSweep)
+    return () => {
+      window.removeEventListener("contextbridge:trigger_full_sweep", onTriggerSweep)
+    }
+  }, [])
+
+  // Automatic full-history capture when opening/reloading a long scrollable chat
+  // Uses progressive hydration retries so heavy 100-200 message chats are always captured automatically
+  useEffect(() => {
+    if (!adapter || !canImport || !currentChatId || settings?.extensionEnabled === false) return
+    if (autoSweptChatIdsRef.current.has(currentChatId)) return
+    if (cancelledSweepChatIdsRef.current.has(currentChatId)) return
+
+    const targetChatId = currentChatId
+    let userInterrupted = false
+    let disposed = false
+    const retryDelays = [950, 2200, 4200, 7000]
+    let activeTimer: NodeJS.Timeout | null = null
+
+    const attemptAutoSweep = async (attemptIdx: number) => {
+      if (disposed || isAutoSweepingRef.current || isImporting) return
+      if (currentChatIdRef.current !== targetChatId) return
+      if (autoSweptChatIdsRef.current.has(targetChatId)) return
+      if (cancelledSweepChatIdsRef.current.has(targetChatId)) return
+      if (settingsRef.current?.extensionEnabled === false) return
+
+      const domTurns = adapter.getMessages(document)
+      const interceptedCount = interceptedFullChatIdsRef.current[targetChatId] || 0
+
+      // If network interception already delivered full history (> visible DOM) on ChatGPT/Claude, skip DOM scrolling
+      if (adapter.id !== "gemini" && interceptedCount > Math.max(domTurns.length, 4)) {
+        autoSweptChatIdsRef.current.add(targetChatId)
+        return
+      }
+
+      const scrollEl = findScrollableChatContainer(adapter, document)
+      if (!scrollEl || scrollEl.scrollHeight <= scrollEl.clientHeight + 200) {
+        if (attemptIdx + 1 < retryDelays.length && !disposed) {
+          const nextDelay = retryDelays[attemptIdx + 1] - retryDelays[attemptIdx]
+          activeTimer = setTimeout(() => {
+            attemptAutoSweep(attemptIdx + 1)
+          }, Math.max(500, nextDelay))
+        }
+        return
+      }
+
+      cancelCollectorRef.current = false
+      const markInterrupted = () => {
+        userInterrupted = true
+      }
+      const eventTarget: EventTarget = scrollEl || window
+      eventTarget.addEventListener("wheel", markInterrupted, { passive: true, once: true })
+      eventTarget.addEventListener("touchstart", markInterrupted, { passive: true, once: true })
+
+      isAutoSweepingRef.current = true
+      try {
+        await executeScrollSweepAndSave({
+          targetChatId,
+          stepDelayMs: 90,
+          isAbortedCheck: () =>
+            disposed ||
+            userInterrupted ||
+            cancelCollectorRef.current ||
+            cancelledSweepChatIdsRef.current.has(targetChatId) ||
+            currentChatIdRef.current !== targetChatId ||
+            settingsRef.current?.extensionEnabled === false
+        })
+      } finally {
+        isAutoSweepingRef.current = false
+        eventTarget.removeEventListener("wheel", markInterrupted)
+        eventTarget.removeEventListener("touchstart", markInterrupted)
       }
     }
-  }, [canImport, currentChatId, settings?.autoImport, isImporting, contexts])
+
+    activeTimer = setTimeout(() => {
+      attemptAutoSweep(0)
+    }, retryDelays[0])
+
+    return () => {
+      disposed = true
+      if (activeTimer) clearTimeout(activeTimer)
+    }
+  }, [adapter, canImport, currentChatId, settings?.extensionEnabled])
 
   const handleInject = async (targetContext: StoredContext): Promise<boolean> => {
     // Requirement 2: Trigger 1 - User clicks Inject
@@ -1464,10 +1724,90 @@ function ActiveBridgeOverlay() {
     )
   }
 
+  const sweepLoaderBanner = sweepProgress ? (
+    <div
+      data-testid="cb-sweep-loader"
+      role="status"
+      aria-live="polite"
+      className="w-[290px] px-3 py-2 rounded-2xl bg-[#18181b]/95 border border-[#3f3f46] text-[#f4f4f5] shadow-2xl backdrop-blur-xl space-y-1.5 animate-slide-up">
+      <div className="flex items-center justify-between text-[11px]">
+        <div className="flex items-center space-x-2 min-w-0">
+          {sweepProgress.phase === "done" || sweepProgress.phase === "partial" ? (
+            <svg
+              className={`w-3.5 h-3.5 shrink-0 ${
+                sweepProgress.phase === "partial" ? "text-amber-400" : "text-emerald-400"
+              }`}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          ) : (
+            <svg className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" viewBox="0 0 24 24" fill="none">
+              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+              <path className="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z" />
+            </svg>
+          )}
+          <span className="font-medium truncate">
+            {sweepProgress.phase === "done"
+              ? "Captured full chat"
+              : sweepProgress.phase === "partial"
+              ? "Partial chat captured"
+              : sweepProgress.phase === "loading"
+              ? "Loading older messages..."
+              : sweepProgress.phase === "saving" || sweepProgress.phase === "finalizing"
+              ? "Saving complete chat..."
+              : "Syncing full chat..."}
+          </span>
+        </div>
+
+        <div className="flex items-center space-x-1.5 shrink-0 ml-2">
+          <span className="text-[10px] font-mono tabular-nums text-slate-300">
+            {sweepProgress.turnsCount} msgs · {sweepProgress.percent}%
+          </span>
+          {sweepProgress.active && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                if (currentChatIdRef.current) {
+                  cancelledSweepChatIdsRef.current.add(currentChatIdRef.current)
+                }
+                sweepTokenRef.current++
+                cancelCollectorRef.current = true
+                setSweepProgress(null)
+              }}
+              className="text-slate-400 hover:text-white p-0.5 cursor-pointer transition-colors"
+              title="Stop syncing">
+              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="w-full h-1 bg-[#27272a] rounded-full overflow-hidden">
+        <div
+          className={`h-full transition-all duration-150 ${
+            sweepProgress.phase === "done"
+              ? "bg-emerald-500"
+              : sweepProgress.phase === "partial"
+              ? "bg-amber-500"
+              : "bg-indigo-500"
+          }`}
+          style={{ width: `${Math.min(100, Math.max(4, sweepProgress.percent))}%` }}
+        />
+      </div>
+    </div>
+  ) : null
+
   if (isMinimized) {
     return (
       <div className={isDark ? "dark" : ""}>
-        <div className="fixed bottom-28 right-6 z-[999999] select-none font-sans">
+        <div className="fixed bottom-28 right-6 z-[999999] select-none font-sans flex flex-col items-end space-y-2">
+          {sweepLoaderBanner}
           <button
             onClick={() => setIsMinimized(false)}
             className="flex items-center space-x-2 px-3.5 py-1.5 rounded-full bg-[#18181b] hover:bg-[#27272a] border border-[#3f3f46] hover:border-[#52525b] text-[#f4f4f5] shadow-xl backdrop-blur-md transition-all cursor-pointer text-xs font-medium"
@@ -1477,7 +1817,7 @@ function ActiveBridgeOverlay() {
             </svg>
             <span>Import</span>
             {eligibleContexts.length > 0 && (
-              <span className="px-1.5 py-0.2 text-[10px] bg-[#27272a] text-[#d4d4d8] border border-white/10 rounded-full font-mono font-semibold">
+              <span className="px-1.5 py-0.5 text-[10px] bg-[#27272a] text-[#d4d4d8] border border-white/10 rounded-full font-mono font-semibold tabular-nums">
                 {eligibleContexts.length}
               </span>
             )}
@@ -1490,6 +1830,7 @@ function ActiveBridgeOverlay() {
   return (
     <div className={isDark ? "dark" : ""}>
       <aside className="fixed bottom-28 right-6 z-[999999] select-none font-sans flex flex-col items-end space-y-2">
+        {sweepLoaderBanner}
         {/* Context Selection Dropdown Menu */}
         {isOpenMenu && (
           <div className="w-[360px] max-h-[460px] flex flex-col rounded-2xl bg-[#18181b] border border-[#3f3f46] shadow-2xl backdrop-blur-xl p-3.5 space-y-3 text-[#f4f4f5] overflow-hidden animate-slide-up">
@@ -1506,7 +1847,7 @@ function ActiveBridgeOverlay() {
                   onClick={(e) => {
                     e.stopPropagation()
                     if (confirm("Clear all stored contexts?")) {
-                      chrome.runtime.sendMessage({ type: "CLEAR_ALL_DATA" }, () => {
+                      safeSendMessage({ type: "CLEAR_ALL_DATA" }, () => {
                         refreshContexts()
                       })
                     }
@@ -1537,13 +1878,11 @@ function ActiveBridgeOverlay() {
                     onClick={(e) => {
                       e.stopPropagation()
                       setDensityModeState(mode)
-                      chrome.runtime
-                        .sendMessage({ type: "SET_DENSITY_MODE", payload: { mode } })
-                        .catch(() => ({}))
+                      safeSendMessage({ type: "SET_DENSITY_MODE", payload: { mode } })
                     }}
                     className={`py-1 text-[10px] font-medium rounded-lg capitalize transition-all cursor-pointer ${
                       densityMode === mode
-                        ? "bg-white text-slate-900 font-bold shadow-xs"
+                        ? "bg-white text-slate-900 font-bold shadow-sm"
                         : "bg-[#18181b] text-slate-300 hover:bg-[#3f3f46] border border-white/5"
                     }`}>
                     {mode === "download" ? "Export" : mode === "complete" ? "Full" : "Smart"}
@@ -1563,7 +1902,7 @@ function ActiveBridgeOverlay() {
                   type="button"
                   onClick={handleImportFullChat}
                   disabled={isImporting}
-                  className="px-3 py-1 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg shadow-xs transition-all cursor-pointer disabled:opacity-50">
+                  className="px-3 py-1 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg shadow-sm transition-all cursor-pointer disabled:opacity-50">
                   Save
                 </button>
               </div>
@@ -1689,7 +2028,7 @@ function ActiveBridgeOverlay() {
             <button
               type="button"
               onClick={() => handleInject(activeSuggestion)}
-              className="px-2.5 py-1 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-full cursor-pointer transition-all shadow-xs">
+              className="px-2.5 py-1 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-full cursor-pointer transition-all shadow-sm">
               Resume
             </button>
             <button
@@ -1752,7 +2091,7 @@ function ActiveBridgeOverlay() {
                   : injectStatus === "error"
                   ? "bg-rose-600 text-white"
                   : primaryContext
-                  ? "bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs"
+                  ? "bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm"
                   : "bg-[#27272a] hover:bg-[#3f3f46] text-[#e4e4e7]"
               }`}>
               <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">

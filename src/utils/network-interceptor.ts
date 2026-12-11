@@ -2,7 +2,8 @@ import type { MessageTurn, PlatformId, StoredContext } from "../types"
 import { isObjectSafeFromPollution } from "./import-validator"
 import {
   buildLocalStateMemory,
-  computeConversationStatistics
+  computeConversationStatistics,
+  mergeTurnsForSameChat
 } from "./local-mode"
 import { extractFencedCodeBlocks } from "./official-export-importer"
 
@@ -49,6 +50,68 @@ export function parseInterceptedPayload(
   }
 
   const obj = payload as Record<string, any>
+
+  // 0. Accumulated multi-payload batch for the same chat (e.g. paginated RPC chunks)
+  if (Array.isArray(obj.payloads) && obj.payloads.length > 0) {
+    let combinedTurns: MessageTurn[] = []
+    let resolvedPlatform: PlatformId = hintPlatform || "chatgpt"
+    let resolvedChatId = hintChatId || ""
+    let resolvedTitle = ""
+    const now = Date.now()
+
+    for (const subPayload of obj.payloads) {
+      const subRes = parseInterceptedPayload(subPayload, resolvedPlatform, resolvedChatId)
+      if (subRes.success && subRes.turns.length > 0) {
+        if (resolvedChatId && subRes.chatId && subRes.chatId !== resolvedChatId) {
+          continue
+        }
+        resolvedPlatform = subRes.platform
+        if (subRes.chatId && !resolvedChatId) resolvedChatId = subRes.chatId
+        if (subRes.chatTitle && !resolvedTitle) resolvedTitle = subRes.chatTitle
+        combinedTurns = mergeTurnsForSameChat(combinedTurns, subRes.turns)
+      }
+    }
+
+    if (combinedTurns.length > 0) {
+      combinedTurns = combinedTurns.map((t, idx) => ({ ...t, sequence: idx + 1 }))
+      const allCodeBlocks = combinedTurns.flatMap((t) => t.codeBlocks || [])
+      const chatTitle = resolvedTitle || `${resolvedPlatform} Conversation`
+      const stats = computeConversationStatistics(combinedTurns, allCodeBlocks, "complete")
+      const stateMemory = buildLocalStateMemory(combinedTurns, allCodeBlocks, chatTitle, "standard")
+      return {
+        success: true,
+        platform: resolvedPlatform,
+        chatId: resolvedChatId,
+        chatTitle,
+        turns: combinedTurns,
+        storedContext: resolvedChatId
+          ? {
+              id: `${resolvedPlatform}:${resolvedChatId}`,
+              sourcePlatform: resolvedPlatform,
+              chatId: resolvedChatId,
+              chatTitle,
+              sourceUrl:
+                resolvedPlatform === "gemini"
+                  ? `https://gemini.google.com/app/${resolvedChatId}`
+                  : resolvedPlatform === "claude"
+                    ? `https://claude.ai/chat/${resolvedChatId}`
+                    : `https://chatgpt.com/c/${resolvedChatId}`,
+              createdAt: now,
+              updatedAt: now,
+              expiresAt: now + 24 * 60 * 60 * 1000,
+              turns: combinedTurns,
+              rawCodeBlocks: allCodeBlocks,
+              statistics: stats,
+              completeness: "complete",
+              snapshotVersion: 1,
+              isPinned: false,
+              contentHash: `${combinedTurns.length}_${resolvedChatId.slice(0, 8)}`,
+              stateMemory
+            }
+          : undefined
+      }
+    }
+  }
 
   // 1. Detect Gemini batchexecute RPC payload
   if ("rawRpcText" in obj && typeof obj.rawRpcText === "string") {
@@ -145,27 +208,40 @@ function parseChatGptIntercepted(
   // otherwise forward traversal from root node.
   let pathNodeIds: string[] = []
 
-  if (item.current_node && mapping[item.current_node]) {
+  if (item.current_node && Object.hasOwn(mapping, item.current_node) && mapping[item.current_node]) {
     let curr: string | null = item.current_node
     const visited = new Set<string>()
-    while (curr && mapping[curr] && !visited.has(curr)) {
+    while (curr && Object.hasOwn(mapping, curr) && mapping[curr] && !visited.has(curr)) {
       visited.add(curr)
       pathNodeIds.unshift(curr)
       curr = mapping[curr].parent || null
+    }
+    // If mapping is flat/disconnected (no parent or children tree pointers anywhere in mapping)
+    // and backward walk only saw current_node, fall back to collecting all message nodes.
+    if (pathNodeIds.length <= 1 && Object.keys(mapping).length > 1) {
+      const hasDagLinks = Object.values(mapping).some((n: any) => {
+        if (!n || typeof n !== "object") return false
+        const hasParent = typeof n.parent === "string" && n.parent.length > 0 && Object.hasOwn(mapping, n.parent)
+        const hasChildren = Array.isArray(n.children) && n.children.length > 0
+        return hasParent || hasChildren
+      })
+      if (!hasDagLinks) {
+        pathNodeIds = []
+      }
     }
   } else {
     // Find root node
     let currentId: string | null = null
     for (const [key, node] of Object.entries(mapping)) {
       if (node && typeof node === "object") {
-        if (!(node as any).parent || !mapping[(node as any).parent]) {
+        if (!(node as any).parent || !Object.hasOwn(mapping, (node as any).parent) || !mapping[(node as any).parent]) {
           currentId = key
           break
         }
       }
     }
     const visited = new Set<string>()
-    while (currentId && mapping[currentId] && !visited.has(currentId)) {
+    while (currentId && Object.hasOwn(mapping, currentId) && mapping[currentId] && !visited.has(currentId)) {
       visited.add(currentId)
       pathNodeIds.push(currentId)
       const node = mapping[currentId]
@@ -174,11 +250,9 @@ function parseChatGptIntercepted(
     }
   }
 
-  // If path traversal collected fewer nodes than exist with messages in mapping,
-  // include all message nodes in chronological order so no turns are missed
-  const totalMessageNodes = Object.values(mapping).filter((n: any) => n && n.message)
-  if (pathNodeIds.length < totalMessageNodes.length) {
-    const sortedNodeIds = Object.entries(mapping)
+  // Fall back to chronological sorting ONLY if tree walking found nothing
+  if (pathNodeIds.length === 0) {
+    pathNodeIds = Object.entries(mapping)
       .filter(([_, n]: [string, any]) => n && n.message)
       .sort((a: [string, any], b: [string, any]) => {
         const tA = a[1].message?.create_time || 0
@@ -186,9 +260,6 @@ function parseChatGptIntercepted(
         return tA - tB
       })
       .map(([id]) => id)
-    if (sortedNodeIds.length > pathNodeIds.length) {
-      pathNodeIds = sortedNodeIds
-    }
   }
 
   for (const nodeId of pathNodeIds) {
@@ -322,10 +393,35 @@ function parseClaudeIntercepted(
     ? new Date(item.updated_at).getTime()
     : createdAt
 
-  const rawMsgs = item.chat_messages || []
+  const rawMsgs: any[] = item.chat_messages || []
+  let orderedMsgs = rawMsgs
+
+  // If Claude provides an active leaf UUID and parent links, walk the active branch
+  // chronologically so rejected/old regenerated branches are excluded.
+  if (typeof item.current_leaf_message_uuid === "string" && rawMsgs.length > 0) {
+    const byUuid = new Map<string, any>()
+    for (const m of rawMsgs) {
+      if (m && typeof m === "object" && typeof m.uuid === "string") {
+        byUuid.set(m.uuid, m)
+      }
+    }
+    const branch: any[] = []
+    const visited = new Set<string>()
+    let currId: string | null = item.current_leaf_message_uuid
+    while (currId && byUuid.has(currId) && !visited.has(currId)) {
+      visited.add(currId)
+      const node = byUuid.get(currId)
+      branch.unshift(node)
+      currId = typeof node.parent_message_uuid === "string" ? node.parent_message_uuid : null
+    }
+    if (branch.length > 0) {
+      orderedMsgs = branch
+    }
+  }
+
   const turns: MessageTurn[] = []
 
-  for (const msg of rawMsgs) {
+  for (const msg of orderedMsgs) {
     if (!msg || typeof msg !== "object") continue
     const rawRole =
       msg.sender === "human"
@@ -336,23 +432,79 @@ function parseClaudeIntercepted(
     if (!rawRole) continue
 
     let text = String(msg.text || "").trim()
-    if (!text && Array.isArray(msg.content)) {
-      text = msg.content
-        .map((c: any) =>
-          typeof c === "string"
-            ? c
-            : c && typeof c === "object" && typeof c.text === "string"
-              ? c.text
-              : ""
-        )
-        .filter(Boolean)
-        .join("\n")
-        .trim()
+    const directArtifactBlocks: import("../types").VerbatimCodeBlock[] = []
+    const artifactProseSections: string[] = []
+
+    const CODE_ARTIFACT_TYPES = new Set([
+      "application/vnd.ant.code",
+      "application/vnd.ant.react",
+      "text/html",
+      "image/svg+xml",
+      "application/vnd.ant.mermaid"
+    ])
+    const CODE_TOOL_NAMES = new Set(["repl", "bash", "code_execution", "python", "javascript"])
+
+    if (Array.isArray(msg.content)) {
+      const contentTexts: string[] = []
+      let hasToolUse = false
+      for (const c of msg.content) {
+        if (typeof c === "string") {
+          contentTexts.push(c)
+        } else if (c && typeof c === "object") {
+          if ((!c.type || c.type === "text") && typeof c.text === "string" && c.text.trim()) {
+            contentTexts.push(c.text.trim())
+          }
+          if (c.type === "tool_use" && c.input && typeof c.input === "object") {
+            hasToolUse = true
+            const toolName = String(c.name || "").toLowerCase()
+            const inputType = String(c.input.type || "").toLowerCase()
+            const isArtifact = toolName === "artifacts"
+            const isMarkdownArtifact = isArtifact && (inputType === "text/markdown" || inputType === "text/plain")
+            const isCodeArtifact =
+              (isArtifact && !isMarkdownArtifact && (CODE_ARTIFACT_TYPES.has(inputType) || Boolean(c.input.language))) ||
+              CODE_TOOL_NAMES.has(toolName)
+
+            const rawContent =
+              typeof c.input.content === "string"
+                ? c.input.content
+                : typeof c.input.code === "string"
+                  ? c.input.code
+                  : ""
+
+            if (isMarkdownArtifact && rawContent.trim()) {
+              const titleLine = c.input.title ? `### ${String(c.input.title).trim()}\n` : ""
+              artifactProseSections.push(`${titleLine}${rawContent.trim()}`)
+            } else if (isCodeArtifact && rawContent.trim()) {
+              const lang = String(c.input.language || (inputType.includes("react") ? "tsx" : inputType === "text/html" ? "html" : "text")).trim()
+              const title = typeof c.input.title === "string" ? c.input.title.trim() : undefined
+              directArtifactBlocks.push({
+                id: `${chatId}-art-${turns.length}-${directArtifactBlocks.length}`,
+                language: lang,
+                filePath: title,
+                code: rawContent.replace(/^\r?\n+|\r?\n+$/g, ""),
+                turnIndex: turns.length
+              })
+            }
+          }
+        }
+      }
+      if (contentTexts.length > 0) {
+        const joined = contentTexts.join("\n\n").trim()
+        if (!text || hasToolUse || joined.length > text.length) {
+          text = joined
+        }
+      }
     }
 
-    if (text.length === 0) continue
+    if (artifactProseSections.length > 0) {
+      text = text ? `${text}\n\n${artifactProseSections.join("\n\n")}` : artifactProseSections.join("\n\n")
+    }
 
-    const codeBlocks = extractFencedCodeBlocks(text, turns.length)
+    const fencedCodeBlocks = extractFencedCodeBlocks(text, turns.length)
+    const codeBlocks = [...fencedCodeBlocks, ...directArtifactBlocks]
+
+    if (text.length === 0 && codeBlocks.length === 0) continue
+
     turns.push({
       id: msg.uuid || `${chatId}:turn:${turns.length}`,
       role: rawRole,
@@ -423,58 +575,63 @@ function parseClaudeIntercepted(
  */
 export function extractConversationFromNextJsChunk(str: string): any | null {
   if (!str || typeof str !== "string") return null
-  const mapIdx = str.indexOf('"mapping"')
-  if (mapIdx === -1) return null
 
-  // Find candidate opening braces before "mapping"
-  const openBraces: number[] = []
-  const startSearch = Math.max(0, mapIdx - 5000)
-  for (let i = startSearch; i < mapIdx; i++) {
-    if (str[i] === "{") openBraces.push(i)
-  }
+  let searchFrom = 0
+  while (searchFrom < str.length) {
+    const mapIdx = str.indexOf('"mapping"', searchFrom)
+    if (mapIdx === -1) return null
+    searchFrom = mapIdx + '"mapping"'.length
 
-  // Check candidate opening braces from closest backwards
-  for (let k = openBraces.length - 1; k >= 0; k--) {
-    const start = openBraces[k]
-    let depth = 0
-    let inString = false
-    let escape = false
+    // Find candidate opening braces before this "mapping" occurrence
+    const openBraces: number[] = []
+    const startSearch = Math.max(0, mapIdx - 50000)
+    for (let i = startSearch; i < mapIdx; i++) {
+      if (str[i] === "{") openBraces.push(i)
+    }
 
-    for (let j = start; j < str.length; j++) {
-      const ch = str[j]
-      if (escape) {
-        escape = false
-        continue
-      }
-      if (ch === "\\") {
-        escape = true
-        continue
-      }
-      if (ch === '"') {
-        inString = !inString
-        continue
-      }
-      if (!inString) {
-        if (ch === "{") {
-          depth++
-        } else if (ch === "}") {
-          depth--
-          if (depth === 0) {
-            const candidate = str.slice(start, j + 1)
-            try {
-              const parsed = JSON.parse(candidate)
-              if (parsed && typeof parsed === "object") {
-                if (parsed.mapping && typeof parsed.mapping === "object") {
-                  return parsed
+    // Check candidate opening braces from closest backwards
+    for (let k = openBraces.length - 1; k >= 0; k--) {
+      const start = openBraces[k]
+      let depth = 0
+      let inString = false
+      let escape = false
+
+      for (let j = start; j < str.length; j++) {
+        const ch = str[j]
+        if (escape) {
+          escape = false
+          continue
+        }
+        if (ch === "\\") {
+          escape = true
+          continue
+        }
+        if (ch === '"') {
+          inString = !inString
+          continue
+        }
+        if (!inString) {
+          if (ch === "{") {
+            depth++
+          } else if (ch === "}") {
+            depth--
+            if (depth === 0) {
+              const candidate = str.slice(start, j + 1)
+              try {
+                const parsed = JSON.parse(candidate)
+                if (parsed && typeof parsed === "object") {
+                  if (parsed.mapping && typeof parsed.mapping === "object") {
+                    return parsed
+                  }
+                  if (parsed.conversation && parsed.conversation.mapping) {
+                    return parsed.conversation
+                  }
                 }
-                if (parsed.conversation && parsed.conversation.mapping) {
-                  return parsed.conversation
-                }
+              } catch {
+                // Not valid JSON at this boundary, continue
               }
-            } catch {
-              // Not valid JSON at this boundary, continue
+              break
             }
-            break
           }
         }
       }
@@ -491,15 +648,15 @@ function parseGeminiIntercepted(
   rawText: string,
   hintChatId?: string
 ): InterceptedPayloadParseResult {
-  const chatId = hintChatId || ""
-  if (!rawText) {
+  const chatId = (hintChatId || "").trim()
+  if (!rawText || !chatId) {
     return {
       success: false,
       platform: "gemini",
       chatId,
       chatTitle: "",
       turns: [],
-      error: "Empty Gemini RPC text"
+      error: !chatId ? "No chatId found for Gemini payload" : "Empty Gemini RPC text"
     }
   }
 
@@ -511,8 +668,8 @@ function parseGeminiIntercepted(
 
     const turns: MessageTurn[] = []
     const now = Date.now()
-
     const envelopes: any[] = []
+    let hasDirectParsedArray = false
 
     if (rawText.includes("AF_initDataCallback")) {
       const match =
@@ -523,6 +680,7 @@ function parseGeminiIntercepted(
           const parsedData = JSON.parse(match[1])
           if (Array.isArray(parsedData)) {
             envelopes.push(parsedData)
+            hasDirectParsedArray = true
           }
         } catch {}
       }
@@ -554,17 +712,23 @@ function parseGeminiIntercepted(
       }
     }
 
+    const seenTurnIds = new Set<string>()
     for (const env of envelopes) {
       if (Array.isArray(env)) {
+        let unpackedString = false
         for (const item of env) {
           if (typeof item === "string" && (item.startsWith("[") || item.startsWith("{"))) {
             try {
               const inner = JSON.parse(item)
               if (Array.isArray(inner)) {
-                findGeminiTurnsInArray(inner, turns, chatId, now)
+                findGeminiTurnsInArray(inner, turns, chatId, now, seenTurnIds)
+                unpackedString = true
               }
             } catch {}
           }
+        }
+        if (hasDirectParsedArray && !unpackedString) {
+          findGeminiTurnsInArray(env, turns, chatId, now, seenTurnIds)
         }
       }
     }
@@ -575,7 +739,7 @@ function parseGeminiIntercepted(
       const stateMemory = buildLocalStateMemory(
         turns,
         allCodeBlocks,
-        "Gemini Conversation",
+        "",
         "standard"
       )
 
@@ -583,13 +747,13 @@ function parseGeminiIntercepted(
         success: true,
         platform: "gemini",
         chatId,
-        chatTitle: "Gemini Conversation",
+        chatTitle: "",
         turns,
         storedContext: {
           id: `gemini:${chatId}`,
           sourcePlatform: "gemini",
           chatId,
-          chatTitle: "Gemini Conversation",
+          chatTitle: "",
           sourceUrl: `https://gemini.google.com/app/${chatId}`,
           createdAt: now,
           updatedAt: now,
@@ -619,60 +783,104 @@ function parseGeminiIntercepted(
   }
 }
 
+function isGeminiMetadataOrUrl(value: string): boolean {
+  const s = value.trim()
+  if (!s) return true
+  if (/^(?:https?:\/\/|\/\/|data:|blob:)/i.test(s)) return true
+  if (/^[a-z]{2}(?:-[a-zA-Z]{2})?$/i.test(s)) return true
+  if (/^(?:rc_|r_|c_)[a-zA-Z0-9_-]{3,}$/.test(s)) return true
+  return false
+}
+
+function isValidGeminiTurnId(id: string): boolean {
+  if (!id || id.length < 3 || id.length > 120) return false
+  if (/^(?:https?:\/\/|\/\/|data:)/i.test(id)) return false
+  if (/^[a-z]{2}(?:-[a-zA-Z]{2})?$/i.test(id)) return false
+  return /^(?:rc_|user|model_|turn_)/i.test(id)
+}
+
 function findGeminiTurnsInArray(
   arr: any[],
   turns: MessageTurn[],
   chatId: string,
-  now: number
+  now: number,
+  seenIds: Set<string>
 ): void {
   for (let i = 0; i < arr.length; i++) {
     const item = arr[i]
-    if (Array.isArray(item)) {
-      if (
-        item.length >= 2 &&
-        typeof item[0] === "string" &&
-        Array.isArray(item[1]) &&
-        typeof item[1][0] === "string"
-      ) {
-        const text = item[1][0].trim()
-        if (text && !text.startsWith("http://") && !text.startsWith("https://")) {
-          const role: "user" | "assistant" =
-            item[0].includes("user") || i % 2 === 0 ? "user" : "assistant"
-          const codeBlocks = extractFencedCodeBlocks(text, turns.length)
-          turns.push({
-            id: item[0],
-            role,
-            text,
-            codeBlocks,
-            sequence: turns.length + 1,
-            chatId,
-            captureSource: "network_interception",
-            capturedAt: now
-          })
-        }
-      } else if (
-        item.length >= 2 &&
-        typeof item[0] === "string" &&
-        typeof item[1] === "string"
-      ) {
-        const text = item[1].trim()
-        if (text && text.length > 1 && !text.startsWith("http://") && !text.startsWith("https://")) {
-          const role: "user" | "assistant" =
-            item[0].includes("user") || i % 2 === 0 ? "user" : "assistant"
-          const codeBlocks = extractFencedCodeBlocks(text, turns.length)
-          turns.push({
-            id: item[0],
-            role,
-            text,
-            codeBlocks,
-            sequence: turns.length + 1,
-            chatId,
-            captureSource: "network_interception",
-            capturedAt: now
-          })
-        }
-      } else {
-        findGeminiTurnsInArray(item, turns, chatId, now)
+    if (!Array.isArray(item)) continue
+
+    let matchedThisTuple = false
+    if (
+      item.length >= 2 &&
+      typeof item[0] === "string" &&
+      isValidGeminiTurnId(item[0]) &&
+      Array.isArray(item[1]) &&
+      typeof item[1][0] === "string"
+    ) {
+      const text = item[1][0].trim()
+      if (!isGeminiMetadataOrUrl(text) && !seenIds.has(item[0])) {
+        seenIds.add(item[0])
+        const idLower = item[0].toLowerCase()
+        const role: "user" | "assistant" =
+          idLower.includes("user") || idLower.startsWith("rc_u")
+            ? "user"
+            : idLower.includes("asst") || idLower.startsWith("rc_a") || idLower.startsWith("rc_cand")
+              ? "assistant"
+              : i % 2 === 0
+                ? "user"
+                : "assistant"
+        const codeBlocks = extractFencedCodeBlocks(text, turns.length)
+        turns.push({
+          id: item[0],
+          role,
+          text,
+          codeBlocks,
+          sequence: turns.length + 1,
+          chatId,
+          captureSource: "network_interception",
+          capturedAt: now
+        })
+        matchedThisTuple = true
+      }
+    } else if (
+      item.length >= 2 &&
+      typeof item[0] === "string" &&
+      isValidGeminiTurnId(item[0]) &&
+      typeof item[1] === "string"
+    ) {
+      const text = item[1].trim()
+      if (text.length > 1 && !isGeminiMetadataOrUrl(text) && !seenIds.has(item[0])) {
+        seenIds.add(item[0])
+        const idLower = item[0].toLowerCase()
+        const role: "user" | "assistant" =
+          idLower.includes("user") || idLower.startsWith("rc_u")
+            ? "user"
+            : idLower.includes("asst") || idLower.startsWith("rc_a") || idLower.startsWith("rc_cand")
+              ? "assistant"
+              : i % 2 === 0
+                ? "user"
+                : "assistant"
+        const codeBlocks = extractFencedCodeBlocks(text, turns.length)
+        turns.push({
+          id: item[0],
+          role,
+          text,
+          codeBlocks,
+          sequence: turns.length + 1,
+          chatId,
+          captureSource: "network_interception",
+          capturedAt: now
+        })
+        matchedThisTuple = true
+      }
+    }
+
+    // Always recurse into nested elements (starting from index 2 if tuple already matched, else all items)
+    const nestedStart = matchedThisTuple ? 2 : 0
+    for (let k = nestedStart; k < item.length; k++) {
+      if (Array.isArray(item[k])) {
+        findGeminiTurnsInArray(item[k], turns, chatId, now, seenIds)
       }
     }
   }

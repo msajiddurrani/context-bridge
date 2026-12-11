@@ -7,7 +7,7 @@ import type {
   VerbatimCodeBlock
 } from "../types"
 import { safeInsertText } from "../utils/dom-insert"
-import { deduplicateCodeBlocks } from "../utils/local-mode"
+import { buildStableTurnFallbackId, deduplicateCodeBlocks } from "../utils/local-mode"
 import { extractStructuredMessageText } from "../utils/text-extractor"
 import {
   formatMarkdownPrompt,
@@ -320,15 +320,19 @@ export class ChatGPTAdapter implements PlatformAdapter {
     const seenTurnIds = new Set<string>()
     // A1 FIX: also track real message ids to collapse nested elements sharing the same id
     const seenMessageIds = new Set<string>()
+    const seenFallbackCount = new Map<string, number>()
     const containerLogs: ChatGptContainerDebug[] = []
 
     topLevelElements.forEach((el, index) => {
       // Determine unit key or identifier
+      const rawTestId = el.getAttribute("data-testid")
+      const scopedTestId =
+        rawTestId && rawTestId !== "conversation-turn" ? rawTestId : null
       const unitKey =
         el.getAttribute("data-chatgpt-search-unit-key") ||
         el.getAttribute("data-content-search-unit-key") ||
         el.getAttribute("data-turn-key") ||
-        el.getAttribute("data-testid") ||
+        scopedTestId ||
         `turn-${index}`
 
       if (seenTurnIds.has(unitKey)) {
@@ -382,7 +386,7 @@ export class ChatGPTAdapter implements PlatformAdapter {
         el.classList.contains("group/user-message") ||
         el.querySelector('.group\\/user-message') !== null
 
-      const hasAssistantBubble =
+      const hasExplicitAssistantAttr =
         unitKey.endsWith(":assistant") ||
         el.hasAttribute("data-markdown-text-style") ||
         el.querySelector('[data-markdown-text-style="assistant-message"]') !== null ||
@@ -390,10 +394,13 @@ export class ChatGPTAdapter implements PlatformAdapter {
         el.querySelector('[data-message-author-role="assistant"]') !== null ||
         el.hasAttribute("data-dil-message-id") ||
         el.querySelector('[data-dil-message-id]') !== null ||
-        el.querySelector('.markdown, div[class*="markdown"], .prose, div[class*="prose"]') !== null ||
-        el.querySelector('[data-testid="message-actions"], [role="toolbar"]') !== null
+        el.querySelector('.markdown, div[class*="markdown"], .prose, div[class*="prose"]') !== null
 
-      if (hasUserBubble && !hasAssistantBubble) {
+      const hasAssistantBubble =
+        hasExplicitAssistantAttr ||
+        (!hasUserBubble && el.querySelector('[data-testid="message-actions"], [role="toolbar"]') !== null)
+
+      if (hasUserBubble && !hasExplicitAssistantAttr) {
         role = "user"
       } else if (hasAssistantBubble) {
         role = "assistant"
@@ -532,16 +539,18 @@ export class ChatGPTAdapter implements PlatformAdapter {
         }
       }
 
-      // F4: If server message id attributes are absent, assign deterministic chat-scoped id
-      // Format: <chatId>:<role>:<textHash>:<indexWithinChat>
+      // F4: If server message id attributes are absent, assign stable position-independent fallback id
       if (!turnMsgId) {
         const effectiveChatId = urlChatId || turnConvId || "active-chat"
-        let hash = 0
-        for (let i = 0; i < cleanedText.length; i++) {
-          hash = (hash << 5) - hash + cleanedText.charCodeAt(i)
-          hash |= 0
-        }
-        turnMsgId = `${effectiveChatId}:${role}:${Math.abs(hash).toString(36)}:${index}`
+        const prevAnchor = turns.length > 0 ? (turns[turns.length - 1].text || "") : ""
+        const curContent = cleanedText || codeBlocks.map((c) => c.code.slice(0, 80)).join("\n")
+        turnMsgId = buildStableTurnFallbackId(
+          effectiveChatId,
+          role,
+          curContent,
+          prevAnchor,
+          seenFallbackCount
+        )
         idSourceAttr = "chat-scoped-fallback"
       }
 

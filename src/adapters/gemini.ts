@@ -7,7 +7,7 @@ import type {
   VerbatimCodeBlock
 } from "../types"
 import { safeInsertText } from "../utils/dom-insert"
-import { deduplicateCodeBlocks } from "../utils/local-mode"
+import { buildStableTurnFallbackId, deduplicateCodeBlocks } from "../utils/local-mode"
 import { extractStructuredMessageText } from "../utils/text-extractor"
 import {
   formatMarkdownPrompt,
@@ -337,29 +337,41 @@ export class GeminiAdapter implements PlatformAdapter {
         .replace(/^(?:User|Assistant|Model)\s*:\s*/i, "")
         .trim()
 
-      // Resolve turn ID
+      // Resolve turn ID (do not trust generic DOM 'id' attribute which can collide sequentially across chats)
+      const domIdAttr = item.node.getAttribute("data-response-id")
+        ? "data-response-id"
+        : item.node.getAttribute("data-query-id")
+        ? "data-query-id"
+        : item.node.getAttribute("data-message-id")
+        ? "data-message-id"
+        : item.node.getAttribute("data-turn-id")
+        ? "data-turn-id"
+        : item.node.querySelector("[data-response-id]")?.getAttribute("data-response-id")
+        ? "data-response-id"
+        : item.node.querySelector("[data-query-id]")?.getAttribute("data-query-id")
+        ? "data-query-id"
+        : null
+
       const domId =
         item.node.getAttribute("data-response-id") ||
         item.node.getAttribute("data-query-id") ||
         item.node.getAttribute("data-message-id") ||
         item.node.getAttribute("data-turn-id") ||
-        item.node.getAttribute("id") ||
         item.node.querySelector("[data-response-id]")?.getAttribute("data-response-id") ||
         item.node.querySelector("[data-query-id]")?.getAttribute("data-query-id")
 
       let turnId = domId
+      const idSourceAttr = domId && domIdAttr ? domIdAttr : "chat-scoped-fallback"
       if (!turnId) {
-        // F4: Deterministic chat-scoped fallback: <chatId>:<role>:<textHash>:<occurrence>
-        let hash = 0
-        for (let i = 0; i < cleanedText.length; i++) {
-          hash = (hash << 5) - hash + cleanedText.charCodeAt(i)
-          hash |= 0
-        }
-        const hashStr = Math.abs(hash).toString(36)
-        const occKey = `${item.role}:${hashStr}`
-        const occ = seenHashCount.get(occKey) || 0
-        seenHashCount.set(occKey, occ + 1)
-        turnId = `${urlChatId || "gemini-chat"}:${item.role}:${hashStr}:${occ}`
+        const prevAnchor = turns.length > 0 ? (turns[turns.length - 1].text || "") : ""
+        const curContent = cleanedText || codeBlocks.map((c) => c.code.slice(0, 80)).join("\n")
+        turnId = buildStableTurnFallbackId(
+          urlChatId || "gemini-chat",
+          item.role,
+          curContent,
+          prevAnchor,
+          seenHashCount
+        )
       }
 
       if (seenTurnIds.has(turnId)) {
@@ -385,7 +397,8 @@ export class GeminiAdapter implements PlatformAdapter {
           codeBlocks,
           attachments: turnAttachments.length > 0 ? turnAttachments : undefined,
           timestamp: Date.now(),
-          chatId: urlChatId || ""
+          chatId: urlChatId || "",
+          idSourceAttr
         })
       }
     })

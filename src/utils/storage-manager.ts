@@ -132,11 +132,39 @@ export async function togglePinContext(id: string): Promise<boolean> {
   return newPinned
 }
 
+async function pruneMessageOwnershipForRemovedChatIds(
+  removedChatIds: Set<string>,
+  keptContexts: Record<string, StoredContext>
+): Promise<void> {
+  if (removedChatIds.size === 0) return
+  try {
+    const activeChatIds = new Set(
+      Object.values(keptContexts)
+        .map((c) => c?.chatId)
+        .filter((cid): cid is string => Boolean(cid))
+    )
+    const ownership = await getMessageOwnership()
+    let modified = false
+    for (const [msgId, ownerChatId] of Object.entries(ownership)) {
+      if (removedChatIds.has(ownerChatId) && !activeChatIds.has(ownerChatId)) {
+        delete ownership[msgId]
+        modified = true
+      }
+    }
+    if (modified) {
+      await storage.set(STORAGE_KEYS.MESSAGE_OWNERSHIP, ownership)
+    }
+  } catch {
+    // Ignore ownership pruning errors
+  }
+}
+
 export async function cleanupExpiredContexts(): Promise<{ prunedCount: number }> {
   const contexts = (await storage.get<Record<string, StoredContext>>(STORAGE_KEYS.CONTEXTS)) || {}
   const now = Date.now()
   let prunedCount = 0
   const kept: Record<string, StoredContext> = {}
+  const removedChatIds = new Set<string>()
 
   for (const [id, ctx] of Object.entries(contexts)) {
     if (ctx.isPinned) {
@@ -145,6 +173,7 @@ export async function cleanupExpiredContexts(): Promise<{ prunedCount: number }>
     }
     if (ctx.expiresAt && ctx.expiresAt <= now) {
       prunedCount++
+      if (ctx.chatId) removedChatIds.add(ctx.chatId)
       continue
     }
     kept[id] = ctx
@@ -152,6 +181,7 @@ export async function cleanupExpiredContexts(): Promise<{ prunedCount: number }>
 
   if (prunedCount > 0) {
     await storage.set(STORAGE_KEYS.CONTEXTS, kept)
+    await pruneMessageOwnershipForRemovedChatIds(removedChatIds, kept)
   }
 
   return { prunedCount }
@@ -188,8 +218,13 @@ export async function getSaveTimeline(): Promise<SaveDecisionRecord[]> {
  */
 export async function deleteContext(id: string): Promise<void> {
   const contexts = (await storage.get<Record<string, StoredContext>>(STORAGE_KEYS.CONTEXTS)) || {}
+  const deletedChatId = contexts[id]?.chatId
   delete contexts[id]
   await storage.set(STORAGE_KEYS.CONTEXTS, contexts)
+
+  if (deletedChatId) {
+    await pruneMessageOwnershipForRemovedChatIds(new Set([deletedChatId]), contexts)
+  }
 
   // Prune any injected map records pointing to this deleted context
   try {
@@ -421,8 +456,11 @@ export async function filterTurnsByMessageOwnership(
   let foreignCount = 0
 
   for (const turn of turns) {
-    const msgId = turn.id
-    if (msgId && ownership[msgId]) {
+    const msgId = typeof turn.id === "string" ? turn.id.trim() : ""
+    if (!msgId) {
+      continue
+    }
+    if (ownership[msgId]) {
       if (ownership[msgId] !== currentChatId) {
         if (ownership[msgId].startsWith("active-") || isGenericOrNewChatId(ownership[msgId])) {
           ownership[msgId] = currentChatId

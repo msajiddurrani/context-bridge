@@ -7,6 +7,7 @@ import {
 } from "./types"
 import {
   cleanupGarbageContexts,
+  clearAllData,
   filterTurnsByMessageOwnership,
   getAllDebugInfo,
   getDensityMode,
@@ -131,11 +132,42 @@ export function updateBadge(state: "SYNC" | "OK" | "ERR" | "IDLE" | "OFF") {
   }
 }
 
+const chatSaveQueues = new Map<string, Promise<any>>()
+
 /**
  * Handles automatic saving of conversation transcripts from content scripts.
+ * Serialized per chat session key so concurrent captures never overwrite each other.
  * Runs 100% locally and offline without external network or AI API dependencies.
  */
 export async function handleAutoSave(payload: {
+  sourcePlatform: PlatformId
+  chatId: string
+  chatTitle: string
+  sourceUrl: string
+  clientSessionId?: string
+  rawTranscript: string
+  rawCodeBlocks: VerbatimCodeBlock[]
+  turns?: MessageTurn[]
+  retryCount?: number
+  isImported?: boolean
+}): Promise<{ success: boolean; contextId?: string; mode?: "local"; error?: string; retryCount?: number }> {
+  const queueKey = `${payload.sourcePlatform}:${payload.chatId || "none"}`
+  const prev = chatSaveQueues.get(queueKey) || Promise.resolve()
+  const runPromise = prev.then(
+    () => runAutoSaveLocked(payload),
+    () => runAutoSaveLocked(payload)
+  )
+  chatSaveQueues.set(queueKey, runPromise)
+  try {
+    return await runPromise
+  } finally {
+    if (chatSaveQueues.get(queueKey) === runPromise) {
+      chatSaveQueues.delete(queueKey)
+    }
+  }
+}
+
+async function runAutoSaveLocked(payload: {
   sourcePlatform: PlatformId
   chatId: string
   chatTitle: string
@@ -282,12 +314,9 @@ export async function handleAutoSave(payload: {
     const existingList = await getStoredContexts()
     const existing = existingList.find((c) => c.id === contextId)
 
-    // Redact credentials and filter out injected prompts from captured turns
+    // Redact credentials and strip any injected handover residue from captured turns
     const processedTurns: MessageTurn[] = (validTurns || []).map((turn) => {
-      let cleanedText = turn.text || ""
-      if (isInjectedTurn(cleanedText)) {
-        cleanedText = stripInjectedContext(cleanedText)
-      }
+      const cleanedText = stripInjectedContext(turn.text || "")
       return {
         ...turn,
         text: redactSensitiveData(cleanedText).redactedText,
@@ -296,7 +325,12 @@ export async function handleAutoSave(payload: {
           code: redactSensitiveData(cb.code).redactedText
         }))
       }
-    }).filter((turn) => turn.text.trim().length > 0 || (turn.codeBlocks && turn.codeBlocks.length > 0))
+    }).filter(
+      (turn) =>
+        turn.text.trim().length > 0 ||
+        (turn.codeBlocks && turn.codeBlocks.length > 0) ||
+        (turn.attachments && turn.attachments.length > 0)
+    )
 
     // Merge turns cleanly for same chat session
     const turns = existing ? mergeTurnsForSameChat(existing.turns || [], processedTurns) : processedTurns
@@ -308,22 +342,37 @@ export async function handleAutoSave(payload: {
       code: redactSensitiveData(cb.code || "").redactedText
     }))
 
+    const unifiedCodeBlocks = deduplicateCodeBlocks(
+      (existing?.rawCodeBlocks || [])
+        .concat(turns.flatMap((t) => t.codeBlocks || []))
+        .concat(sanitizedRawCodeBlocks)
+        .map((cb) => ({
+          ...cb,
+          code: redactSensitiveData(cb.code || "").redactedText
+        }))
+    )
+
+    const redactedRawTitle = redactSensitiveData(rawTitle).redactedText
     const densityMode = await getDensityMode()
     const localStateMemory = buildLocalStateMemory(
       turns,
-      deduplicateCodeBlocks(sanitizedRawCodeBlocks),
-      hasRealTitle ? rawTitle : "",
+      unifiedCodeBlocks,
+      hasRealTitle ? redactedRawTitle : "",
       densityMode
     )
+    localStateMemory.objective = redactSensitiveData(localStateMemory.objective || "").redactedText
+    localStateMemory.currentWork = redactSensitiveData(localStateMemory.currentWork || "").redactedText
 
     const isPlaceholderTitle =
-      !rawTitle ||
-      isGenericFillerText(rawTitle) ||
-      /message collapsed/i.test(rawTitle) ||
-      /collapsed message/i.test(rawTitle) ||
-      rawTitle.toLowerCase() === "new chat"
+      !redactedRawTitle ||
+      isGenericFillerText(redactedRawTitle) ||
+      /message collapsed/i.test(redactedRawTitle) ||
+      /collapsed message/i.test(redactedRawTitle) ||
+      redactedRawTitle.toLowerCase() === "new chat"
 
-    const effectiveTitle = !isPlaceholderTitle ? rawTitle : (localStateMemory.objective || "Active Discussion")
+    const effectiveTitle = !isPlaceholderTitle
+      ? redactedRawTitle
+      : (localStateMemory.objective || "Active Discussion")
 
     const tempId = "none"
     const realChatId = payload.chatId
@@ -374,7 +423,7 @@ export async function handleAutoSave(payload: {
     const completeness = (payload as any).completeness || existing?.completeness || "complete"
     const statistics = computeConversationStatistics(
       turns,
-      sanitizedRawCodeBlocks,
+      unifiedCodeBlocks,
       completeness
     )
 
@@ -389,15 +438,7 @@ export async function handleAutoSave(payload: {
       expiresAt,
       isPinned: existing?.isPinned ?? false,
       stateMemory: localStateMemory,
-      rawCodeBlocks: deduplicateCodeBlocks(
-        (existing?.rawCodeBlocks || [])
-          .concat(turns.flatMap((t) => t.codeBlocks || []))
-          .concat(sanitizedRawCodeBlocks)
-          .map((cb) => ({
-            ...cb,
-            code: redactSensitiveData(cb.code || "").redactedText
-          }))
-      ),
+      rawCodeBlocks: unifiedCodeBlocks,
       rawTranscript: redactSensitiveData(
         turns.map((t) => `${t.role.toUpperCase()}:\n${t.text}`).join("\n\n---\n\n") || payload.rawTranscript
       ).redactedText,
@@ -587,6 +628,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getSaveTimeline()
       .then((timeline) => sendResponse({ success: true, timeline }))
       .catch((err) => sendResponse({ success: false, error: err?.message, timeline: [] }))
+    return true
+  }
+
+  // 11. Clear all stored user data
+  if (message?.type === "CLEAR_ALL_DATA") {
+    clearAllData()
+      .then(() => {
+        updateBadge("IDLE")
+        sendResponse({ success: true })
+      })
+      .catch((err) => sendResponse({ success: false, error: err?.message }))
     return true
   }
 

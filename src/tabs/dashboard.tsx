@@ -17,6 +17,7 @@ import {
 } from "../utils/local-mode"
 import { formatMarkdownHandoverExport } from "../utils/prompt-formatter"
 import { buildPreviewInjectedText } from "../utils/prompt-preview"
+import { redactSensitiveData } from "../utils/redaction"
 import {
   clearAllData,
   cleanupGarbageContexts,
@@ -223,9 +224,19 @@ function getPlatformBadge(platform: PlatformId | string) {
 
 export default function DashboardPage() {
   const [contexts, setContexts] = useState<StoredContext[]>([])
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    try {
+      if (typeof window !== "undefined") {
+        const param = new URLSearchParams(window.location.search).get("chat")
+        if (param) return param
+      }
+    } catch {}
+    return null
+  })
   const [searchQuery, setSearchQuery] = useState("")
+  const [turnFilterQuery, setTurnFilterQuery] = useState("")
   const [platformFilter, setPlatformFilter] = useState<"all" | PlatformId>("all")
+  const transcriptContainerRef = useRef<HTMLDivElement>(null)
 
   // Workspace View Tabs (Default to "transcript" so users immediately see conversation)
   const [activeTab, setActiveTab] = useState<"transcript" | "code" | "summary" | "handover">("transcript")
@@ -314,7 +325,8 @@ export default function DashboardPage() {
         const matchWork = ctx.stateMemory?.currentWork?.toLowerCase().includes(q)
         const matchPlatform = ctx.sourcePlatform.toLowerCase().includes(q)
         const matchCode = ctx.rawCodeBlocks?.some((b) => b.code.toLowerCase().includes(q))
-        return matchTitle || matchObjective || matchWork || matchPlatform || matchCode
+        const matchTurns = ctx.turns?.some((t) => (t.text || "").toLowerCase().includes(q))
+        return matchTitle || matchObjective || matchWork || matchPlatform || matchCode || matchTurns
       })
       .sort((a, b) => {
         if (a.isPinned && !b.isPinned) return -1
@@ -337,6 +349,11 @@ export default function DashboardPage() {
     if (selectedContext && selectedContext.id !== selectedId) {
       setSelectedId(selectedContext.id)
     }
+  }, [selectedContext?.id])
+
+  // Reset in-chat turn filter when switching conversations
+  useEffect(() => {
+    setTurnFilterQuery("")
   }, [selectedContext?.id])
 
   // Set default target platform when context changes
@@ -407,6 +424,48 @@ export default function DashboardPage() {
     showToast("Exported backup file (.json)")
   }
 
+  function sanitizeImportedContext(item: StoredContext): StoredContext {
+    const cleanTurns = (item.turns || []).map((t) => ({
+      ...t,
+      text: redactSensitiveData(t.text || "").redactedText,
+      codeBlocks: (t.codeBlocks || []).map((b) => ({
+        ...b,
+        code: redactSensitiveData(b.code || "").redactedText
+      }))
+    }))
+    const cleanCodeBlocks = (item.rawCodeBlocks || []).map((b) => ({
+      ...b,
+      code: redactSensitiveData(b.code || "").redactedText
+    }))
+    return {
+      ...item,
+      chatTitle: redactSensitiveData(item.chatTitle || "").redactedText,
+      rawTranscript: redactSensitiveData(item.rawTranscript || "").redactedText,
+      turns: cleanTurns,
+      rawCodeBlocks: cleanCodeBlocks,
+      stateMemory: item.stateMemory
+        ? {
+            ...item.stateMemory,
+            objective: redactSensitiveData(item.stateMemory.objective || "").redactedText,
+            currentWork: redactSensitiveData(item.stateMemory.currentWork || "").redactedText,
+            criticalSnippets: (item.stateMemory.criticalSnippets || []).map((b) => ({
+              ...b,
+              code: redactSensitiveData(b.code || "").redactedText
+            })),
+            architectureDecisions: (item.stateMemory.architectureDecisions || []).map(
+              (d: string) => redactSensitiveData(d).redactedText
+            ),
+            blockersAndErrors: (item.stateMemory.blockersAndErrors || []).map(
+              (b: string) => redactSensitiveData(b).redactedText
+            ),
+            nextSteps: (item.stateMemory.nextSteps || []).map(
+              (n: string) => redactSensitiveData(n).redactedText
+            )
+          }
+        : item.stateMemory
+    }
+  }
+
   function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
@@ -420,7 +479,7 @@ export default function DashboardPage() {
         const validation = validateImportedBackup(parsed)
         if (validation.valid && validation.contexts.length > 0) {
           for (const item of validation.contexts) {
-            await saveContext(item)
+            await saveContext(sanitizeImportedContext(item))
           }
           await loadData()
           showToast(`Imported ${validation.contexts.length} conversations from backup!`)
@@ -430,7 +489,7 @@ export default function DashboardPage() {
         const official = parseOfficialPlatformExport(text)
         if (official.success && official.conversations.length > 0) {
           for (const item of official.conversations) {
-            await saveContext(item)
+            await saveContext(sanitizeImportedContext(item))
           }
           await loadData()
           showToast(
@@ -508,7 +567,7 @@ export default function DashboardPage() {
       )}
 
       {/* ===== Fixed Top App Navigation Header (Never Scrolls) ===== */}
-      <header className="h-16 bg-white border-b border-slate-200/90 px-6 flex items-center justify-between shrink-0 z-30 shadow-2xs">
+      <header className="h-16 bg-white border-b border-slate-200/90 px-6 flex items-center justify-between shrink-0 z-30 shadow-sm">
         {/* Left: Brand Identity */}
         <div className="flex items-center space-x-3">
           <img
@@ -517,17 +576,17 @@ export default function DashboardPage() {
             className="w-8 h-8 object-contain shrink-0"
           />
           <div>
-            <h1 className="text-sm font-extrabold text-slate-900 tracking-tight leading-none">
+            <h1 className="text-[15px] font-bold text-slate-900 tracking-tight leading-none">
               Context Bridge
             </h1>
-            <span className="text-[11px] text-slate-400 font-medium leading-none block mt-1">
+            <span className="text-[11.5px] text-slate-500 font-medium leading-none block mt-1">
               Cross-Platform Conversation Sync
             </span>
           </div>
         </div>
 
         {/* Center: Clean Non-Technical Count Pill */}
-        <div className="hidden md:flex items-center space-x-2 px-3.5 py-1.5 rounded-full bg-slate-100 border border-slate-200/80 text-xs text-slate-700 font-semibold">
+        <div className="hidden md:flex items-center space-x-2 px-3.5 py-1.5 rounded-full bg-slate-100 border border-slate-200/80 text-xs text-slate-700 font-semibold tabular-nums">
           <span className="w-2 h-2 rounded-full bg-indigo-500" />
           <span>{contexts.length} Saved {contexts.length === 1 ? "Conversation" : "Conversations"}</span>
         </div>
@@ -537,7 +596,7 @@ export default function DashboardPage() {
           <button
             type="button"
             onClick={handleExportAll}
-            className="flex items-center space-x-2 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold transition-all cursor-pointer shadow-2xs hover:shadow-xs active:scale-95">
+            className="flex items-center space-x-2 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold transition-all cursor-pointer shadow-sm hover:shadow active:scale-95">
             <IconDownload className="w-4 h-4 text-slate-500" />
             <span>Export Backup</span>
           </button>
@@ -545,7 +604,7 @@ export default function DashboardPage() {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex items-center space-x-2 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold transition-all cursor-pointer shadow-2xs hover:shadow-xs active:scale-95">
+            className="flex items-center space-x-2 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold transition-all cursor-pointer shadow-sm hover:shadow active:scale-95">
             <IconUpload className="w-4 h-4 text-slate-500" />
             <span>Import</span>
           </button>
@@ -605,14 +664,14 @@ export default function DashboardPage() {
                     key={plat}
                     type="button"
                     onClick={() => setPlatformFilter(plat)}
-                    className={`flex-1 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center space-x-1.5 capitalize ${
+                    className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer flex items-center justify-center space-x-1.5 capitalize ${
                       isSelected
-                        ? "bg-white text-slate-900 shadow-xs border border-slate-200/80"
+                        ? "bg-white text-slate-900 shadow-sm border border-slate-200/80 font-bold"
                         : "text-slate-600 hover:text-slate-900 hover:bg-white/40"
                     }`}>
                     <span>{plat === "chatgpt" ? "GPT" : plat}</span>
                     <span
-                      className={`text-[10px] px-1.5 py-0.2 rounded-md font-mono ${
+                      className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono tabular-nums leading-none ${
                         isSelected
                           ? "bg-indigo-50 text-indigo-700 font-bold"
                           : "bg-slate-200/80 text-slate-600 font-medium"
@@ -657,8 +716,8 @@ export default function DashboardPage() {
                     onClick={() => setSelectedId(ctx.id)}
                     className={`p-4 rounded-2xl border transition-all cursor-pointer select-none space-y-3 ${
                       isSelected
-                        ? "bg-indigo-50/50 border-indigo-400 ring-2 ring-indigo-200/60 shadow-xs"
-                        : "bg-white hover:bg-slate-50 border-slate-200/80 hover:border-slate-300 shadow-2xs"
+                        ? "bg-indigo-50/60 border-indigo-400 ring-2 ring-indigo-200/60 shadow-sm"
+                        : "bg-white hover:bg-slate-50 border-slate-200/80 hover:border-slate-300 shadow-sm"
                     }`}>
                     {/* Card Top: Platform + Status + Actions */}
                     <div className="flex items-center justify-between">
@@ -670,13 +729,13 @@ export default function DashboardPage() {
                         </span>
 
                         {isPinned && (
-                          <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded-md flex items-center space-x-1">
+                          <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md flex items-center space-x-1">
                             <IconPin className="w-2.5 h-2.5" filled={true} />
                             <span>Pinned</span>
                           </span>
                         )}
 
-                        <span className="text-[11px] text-slate-400 font-medium">
+                        <span className="text-[11px] text-slate-400 font-medium tabular-nums">
                           {formatAge(ctx.updatedAt || ctx.createdAt)}
                         </span>
                       </div>
@@ -708,8 +767,8 @@ export default function DashboardPage() {
 
                     {/* Chat Title */}
                     <h2
-                      className={`text-xs font-bold leading-snug line-clamp-1 ${
-                        isSelected ? "text-indigo-950 font-extrabold" : "text-slate-900"
+                      className={`text-[13px] font-semibold leading-snug line-clamp-1 ${
+                        isSelected ? "text-indigo-950 font-bold" : "text-slate-900"
                       }`}
                       title={ctx.chatTitle}>
                       {ctx.chatTitle || "Untitled Chat"}
@@ -752,9 +811,16 @@ export default function DashboardPage() {
 
                     {/* Card Meta Footer */}
                     <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-xs font-semibold text-slate-500">
-                      <span>{messageCount} {messageCount === 1 ? "message" : "messages"}</span>
+                      <div className="flex items-center space-x-2">
+                        <span className="tabular-nums">{messageCount} {messageCount === 1 ? "message" : "messages"}</span>
+                        {ctx.completeness && ctx.completeness !== "complete" && (
+                          <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md">
+                            Partial
+                          </span>
+                        )}
+                      </div>
                       {stats.codeBlockCount > 0 && (
-                        <span className="text-indigo-600 font-mono text-[11px] flex items-center space-x-1">
+                        <span className="text-indigo-600 font-mono text-[11px] flex items-center space-x-1 tabular-nums">
                           <IconCode className="w-3 h-3" />
                           <span>{stats.codeBlockCount} code</span>
                         </span>
@@ -774,11 +840,11 @@ export default function DashboardPage() {
           {selectedContext ? (
             <div className="flex-1 flex flex-col overflow-hidden">
               {/* 1. FIXED CONVERSATION HEADER & TOOLBAR (NEVER SCROLLS) */}
-              <div className="bg-white border-b border-slate-200/90 px-6 py-4 shrink-0 shadow-2xs z-20">
+              <div className="bg-white border-b border-slate-200/90 px-6 py-4 shrink-0 shadow-sm z-20">
                 <div className="max-w-5xl mx-auto space-y-3.5">
                   <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
                     <div className="space-y-1.5 min-w-0">
-                      <div className="flex items-center space-x-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {(() => {
                           const b = getPlatformBadge(selectedContext.sourcePlatform)
                           return (
@@ -790,6 +856,16 @@ export default function DashboardPage() {
                           )
                         })()}
 
+                        {selectedContext.completeness === "partial" || selectedContext.completeness === "viewport_only" ? (
+                          <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                            Partial Capture
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                            Full History
+                          </span>
+                        )}
+
                         {selectedContext.isPinned && (
                           <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md flex items-center space-x-1">
                             <IconPin className="w-2.5 h-2.5" filled={true} />
@@ -798,7 +874,7 @@ export default function DashboardPage() {
                         )}
 
                         <span className="text-slate-300 text-xs">•</span>
-                        <span className="text-xs text-slate-500 font-medium">
+                        <span className="text-xs text-slate-500 font-medium tabular-nums">
                           Saved {formatAge(selectedContext.updatedAt || selectedContext.createdAt)}
                         </span>
 
@@ -809,7 +885,7 @@ export default function DashboardPage() {
                               href={selectedContext.sourceUrl}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center space-x-1 text-indigo-600 hover:text-indigo-800 text-xs font-bold hover:underline">
+                              className="inline-flex items-center space-x-1 text-indigo-600 hover:text-indigo-800 text-xs font-semibold hover:underline">
                               <span>Open original</span>
                               <IconExternalLink className="w-3 h-3" />
                             </a>
@@ -818,7 +894,7 @@ export default function DashboardPage() {
                       </div>
 
                       <h1
-                        className="text-lg font-extrabold text-slate-900 tracking-tight truncate"
+                        className="text-xl font-bold text-slate-900 tracking-tight truncate"
                         title={selectedContext.chatTitle}>
                         {selectedContext.chatTitle || "Untitled Conversation"}
                       </h1>
@@ -858,9 +934,9 @@ export default function DashboardPage() {
                               setTargetPlatform(plat)
                               handleCopyPrompt(plat)
                             }}
-                            className={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer capitalize ${
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-all cursor-pointer capitalize ${
                               targetPlatform === plat
-                                ? "bg-white text-indigo-700 shadow-2xs border border-slate-200"
+                                ? "bg-white text-indigo-700 shadow-sm border border-slate-200 font-bold"
                                 : "text-slate-600 hover:text-slate-900"
                             }`}
                             title={`Format context for ${plat}`}>
@@ -873,7 +949,7 @@ export default function DashboardPage() {
                       <button
                         type="button"
                         onClick={handleDownloadMarkdown}
-                        className="px-3 py-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center space-x-1.5 shadow-2xs hover:shadow-xs active:scale-95 transition-all cursor-pointer"
+                        className="px-3 py-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold rounded-xl text-xs flex items-center space-x-1.5 shadow-sm hover:shadow active:scale-95 transition-all cursor-pointer"
                         title="Download Markdown">
                         <IconDownload className="w-3.5 h-3.5 text-slate-500" />
                         <span>Download</span>
@@ -929,16 +1005,16 @@ export default function DashboardPage() {
                           key={tab.id}
                           type="button"
                           onClick={() => setActiveTab(tab.id as any)}
-                          className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-2 ${
+                          className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer flex items-center space-x-2 ${
                             isActive
-                              ? "bg-slate-900 text-white shadow-xs"
+                              ? "bg-slate-900 text-white shadow-sm font-bold"
                               : "text-slate-600 hover:text-slate-900 hover:bg-slate-100/80"
                           }`}>
                           <Icon className={`w-3.5 h-3.5 ${isActive ? "text-indigo-300" : "text-slate-400"}`} />
                           <span>{tab.label}</span>
                           {tab.badge !== null && tab.badge > 0 && (
                             <span
-                              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold tabular-nums leading-none ${
                                 isActive
                                   ? "bg-slate-800 text-slate-200"
                                   : "bg-slate-200 text-slate-700"
@@ -954,93 +1030,144 @@ export default function DashboardPage() {
               </div>
 
               {/* 2. THE DETAILS BOX (ONLY THIS SCROLLS INTERNALLY - PAGE REMAINS FIXED) */}
-              <div className="flex-1 overflow-y-auto px-6 py-6">
+              <div ref={transcriptContainerRef} className="flex-1 overflow-y-auto px-6 py-6">
                 <div className="max-w-4xl mx-auto w-full space-y-4">
                   {/* TAB 1: CONVERSATION */}
                   {activeTab === "transcript" && (
                     <div className="space-y-4">
+                      {/* In-Chat Navigation & Search Bar for Long Threads */}
+                      {selectedContext.turns && selectedContext.turns.length >= 10 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200/90 rounded-xl px-3.5 py-2 shadow-sm">
+                          <div className="relative flex-1 min-w-[200px]">
+                            <IconSearch className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                            <input
+                              type="text"
+                              value={turnFilterQuery}
+                              onChange={(e) => setTurnFilterQuery(e.target.value)}
+                              placeholder={`Filter within ${selectedContext.turns.length} messages...`}
+                              className="w-full bg-slate-50 focus:bg-white border border-slate-200/80 focus:border-indigo-500 rounded-lg pl-8 pr-7 py-1 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-100 transition-all"
+                            />
+                            {turnFilterQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setTurnFilterQuery("")}
+                                className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 cursor-pointer">
+                                <IconClose className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex items-center space-x-1.5 text-[11px] font-semibold">
+                            <button
+                              type="button"
+                              onClick={() => transcriptContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer">
+                              First (#1)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const el = transcriptContainerRef.current
+                                if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" })
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer tabular-nums">
+                              Latest (#{selectedContext.turns.length})
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {!selectedContext.turns || selectedContext.turns.length === 0 ? (
                         <div className="p-12 text-center bg-white border border-dashed border-slate-200 rounded-2xl text-slate-400 space-y-2">
                           <IconMessageSquare className="w-8 h-8 mx-auto text-slate-300" />
-                          <p className="text-xs font-bold text-slate-700">No messages recorded</p>
+                          <p className="text-sm font-semibold text-slate-700">No messages recorded</p>
                           <p className="text-xs text-slate-500 max-w-sm mx-auto">
                             This conversation was saved without messages.
                           </p>
                         </div>
                       ) : (
-                        selectedContext.turns.map((turn: MessageTurn, idx: number) => {
-                          const isUser = turn.role === "user"
-                          const platformBadge = getPlatformBadge(selectedContext.sourcePlatform)
+                        selectedContext.turns
+                          .map((turn: MessageTurn, originalIdx: number) => ({ turn, originalIdx }))
+                          .filter(({ turn }) => {
+                            if (!turnFilterQuery.trim()) return true
+                            const q = turnFilterQuery.toLowerCase()
+                            return (
+                              (turn.text || "").toLowerCase().includes(q) ||
+                              (turn.codeBlocks || []).some((cb) => (cb.code || "").toLowerCase().includes(q))
+                            )
+                          })
+                          .map(({ turn, originalIdx }) => {
+                            const isUser = turn.role === "user"
+                            const platformBadge = getPlatformBadge(selectedContext.sourcePlatform)
 
-                          return (
-                            <div
-                              key={turn.id || idx}
-                              className={`p-5 rounded-2xl border select-text space-y-3 ${
-                                isUser
-                                  ? "bg-slate-50/90 border-slate-200/90"
-                                  : "bg-white border-slate-200 shadow-2xs"
-                              }`}>
-                              {/* Message Header */}
-                              <div className="flex items-center justify-between">
-                                <div className="flex items-center space-x-2.5">
-                                  <div
-                                    className={`w-7 h-7 rounded-xl flex items-center justify-center text-xs font-bold ${
-                                      isUser
-                                        ? "bg-slate-200 text-slate-700"
-                                        : "bg-indigo-600 text-white shadow-2xs"
-                                    }`}>
-                                    {isUser ? (
-                                      <IconUser className="w-4 h-4" />
-                                    ) : (
-                                      <span className="text-[11px] font-black uppercase">
-                                        {platformBadge.name[0]}
-                                      </span>
-                                    )}
+                            return (
+                              <div
+                                key={`${turn.id || "t"}-${originalIdx}`}
+                                className={`p-5 rounded-2xl border select-text space-y-3 ${
+                                  isUser
+                                    ? "bg-slate-50/95 border-slate-200/90"
+                                    : "bg-white border-slate-200 shadow-sm"
+                                }`}>
+                                {/* Message Header */}
+                                <div className="flex items-center justify-between">
+                                  <div className="flex items-center space-x-2.5">
+                                    <div
+                                      className={`w-7 h-7 rounded-xl flex items-center justify-center text-xs font-bold ${
+                                        isUser
+                                          ? "bg-slate-200 text-slate-700"
+                                          : "bg-indigo-600 text-white shadow-sm"
+                                      }`}>
+                                      {isUser ? (
+                                        <IconUser className="w-4 h-4" />
+                                      ) : (
+                                        <span className="text-[11px] font-black uppercase">
+                                          {platformBadge.name[0]}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="text-[13px] font-semibold text-slate-900">
+                                      {isUser ? "You" : platformBadge.name}
+                                    </span>
                                   </div>
-                                  <span className="text-xs font-bold text-slate-900">
-                                    {isUser ? "You" : platformBadge.name}
+
+                                  <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                                    #{originalIdx + 1} / {selectedContext.turns?.length || 0}
                                   </span>
                                 </div>
 
-                                <span className="text-[11px] text-slate-400 font-mono">
-                                  #{idx + 1}
-                                </span>
-                              </div>
-
-                              {/* Message Text */}
-                              <div className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed font-sans">
-                                {turn.text}
-                              </div>
-
-                              {/* Embedded Code Blocks */}
-                              {turn.codeBlocks && turn.codeBlocks.length > 0 && (
-                                <div className="space-y-3 pt-2">
-                                  {turn.codeBlocks.map((cb, cIdx) => (
-                                    <div
-                                      key={cIdx}
-                                      className="rounded-xl bg-[#0F172A] border border-slate-800 overflow-hidden font-mono text-xs text-slate-200 shadow-sm">
-                                      <div className="bg-[#0A0F1D] px-4 py-2 border-b border-slate-800 flex items-center justify-between">
-                                        <span className="text-indigo-400 text-[10px] uppercase font-bold">
-                                          {cb.language || "code"}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleCopySnippet(cb.code, cIdx)}
-                                          className="text-xs text-slate-300 hover:text-white font-semibold cursor-pointer flex items-center space-x-1.5 transition-colors">
-                                          <IconCopy className="w-3.5 h-3.5" />
-                                          <span>Copy Code</span>
-                                        </button>
-                                      </div>
-                                      <pre className="p-4 whitespace-pre-wrap overflow-x-auto text-slate-300">
-                                        {cb.code}
-                                      </pre>
-                                    </div>
-                                  ))}
+                                {/* Message Text */}
+                                <div className="text-[13.5px] text-slate-800 whitespace-pre-wrap break-words leading-[1.65] font-sans">
+                                  {turn.text}
                                 </div>
-                              )}
-                            </div>
-                          )
-                        })
+
+                                {/* Embedded Code Blocks */}
+                                {turn.codeBlocks && turn.codeBlocks.length > 0 && (
+                                  <div className="space-y-3 pt-2">
+                                    {turn.codeBlocks.map((cb, cIdx) => (
+                                      <div
+                                        key={cIdx}
+                                        className="rounded-xl bg-[#0F172A] border border-slate-800 overflow-hidden font-mono text-[12.5px] leading-[1.6] text-slate-200 shadow-sm">
+                                        <div className="bg-[#0A0F1D] px-4 py-2 border-b border-slate-800 flex items-center justify-between">
+                                          <span className="text-indigo-400 text-[10px] uppercase font-bold tracking-wide">
+                                            {cb.language || "code"}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleCopySnippet(cb.code, cIdx)}
+                                            className="text-xs text-slate-300 hover:text-white font-semibold cursor-pointer flex items-center space-x-1.5 transition-colors">
+                                            <IconCopy className="w-3.5 h-3.5" />
+                                            <span>Copy Code</span>
+                                          </button>
+                                        </div>
+                                        <pre className="p-4 whitespace-pre-wrap overflow-x-auto text-slate-200">
+                                          {cb.code}
+                                        </pre>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })
                       )}
                     </div>
                   )}
@@ -1077,13 +1204,13 @@ export default function DashboardPage() {
                                 <button
                                   type="button"
                                   onClick={() => handleCopySnippet(block.code, idx)}
-                                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs transition-colors cursor-pointer flex items-center space-x-1.5 shadow-2xs">
+                                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-colors cursor-pointer flex items-center space-x-1.5 shadow-sm">
                                   <IconCopy className="w-3.5 h-3.5" />
                                   <span>{copiedSnippetIndex === idx ? "Copied!" : "Copy Code"}</span>
                                 </button>
                               </div>
 
-                              <pre className="p-4 text-xs font-mono leading-relaxed overflow-x-auto whitespace-pre select-text text-slate-200">
+                              <pre className="p-4 text-[12.5px] font-mono leading-[1.6] overflow-x-auto whitespace-pre select-text text-slate-200">
                                 <code>{block.code}</code>
                               </pre>
                             </div>
@@ -1099,7 +1226,7 @@ export default function DashboardPage() {
                       {(() => {
                         const summary = generateCleanSummary(selectedContext)
                         return (
-                          <div className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-3.5 shadow-xs">
+                          <div className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-3.5 shadow-sm">
                             <div className="flex items-center space-x-2 text-slate-800">
                               <IconDocumentText className="w-4 h-4 text-indigo-600 shrink-0" />
                               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">
@@ -1107,7 +1234,7 @@ export default function DashboardPage() {
                               </h3>
                             </div>
 
-                            <ul className="space-y-2.5 text-xs text-slate-700 leading-relaxed font-medium">
+                            <ul className="space-y-2.5 text-[13px] text-slate-700 leading-relaxed font-medium">
                               {summary.highlights.map((point, idx) => (
                                 <li key={idx} className="flex items-start space-x-2.5">
                                   <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0 mt-1.5" />
@@ -1125,7 +1252,7 @@ export default function DashboardPage() {
                         if (sharedLinks.length === 0) return null
 
                         return (
-                          <div className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-3 shadow-xs">
+                          <div className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-3 shadow-sm">
                             <div className="flex items-center justify-between">
                               <div className="flex items-center space-x-2 text-indigo-700">
                                 <IconExternalLink className="w-4 h-4 shrink-0 text-indigo-600" />
@@ -1142,7 +1269,7 @@ export default function DashboardPage() {
                                   href={link.url}
                                   target="_blank"
                                   rel="noreferrer noopener"
-                                  className="group flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-400 hover:shadow-xs transition-all cursor-pointer">
+                                  className="group flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-400 hover:shadow-sm transition-all cursor-pointer">
                                   <div className="flex items-center space-x-2.5 min-w-0 pr-2">
                                     <span className="px-2 py-0.5 rounded bg-white group-hover:bg-indigo-50 text-slate-600 group-hover:text-indigo-700 text-[10px] font-mono font-bold shrink-0 transition-colors">
                                       {link.domain}
@@ -1165,7 +1292,7 @@ export default function DashboardPage() {
 
                   {/* TAB 4: EXPORTED PROMPT */}
                   {activeTab === "handover" && (
-                    <div className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-4 shadow-xs">
+                    <div className="bg-white border border-slate-200/90 rounded-2xl p-6 space-y-4 shadow-sm">
                       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
                         <div>
                           <h2 className="text-sm font-bold text-slate-900 tracking-tight">
@@ -1179,13 +1306,13 @@ export default function DashboardPage() {
                         <button
                           type="button"
                           onClick={() => handleCopyPrompt()}
-                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer flex items-center space-x-1.5 active:scale-95">
+                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl shadow-sm transition-all cursor-pointer flex items-center space-x-1.5 active:scale-95">
                           <IconCopy className="w-3.5 h-3.5" />
                           <span>Copy Prompt</span>
                         </button>
                       </div>
 
-                      <pre className="p-4 rounded-xl bg-slate-900 text-slate-200 font-mono text-xs leading-relaxed max-h-[460px] overflow-y-auto whitespace-pre-wrap select-text">
+                      <pre className="p-4 rounded-xl bg-slate-900 text-slate-200 font-mono text-[12.5px] leading-[1.6] max-h-[460px] overflow-y-auto whitespace-pre-wrap select-text">
                         {generatedPrompt}
                       </pre>
                     </div>
@@ -1197,7 +1324,7 @@ export default function DashboardPage() {
             /* Welcoming Clean State */
             <div className="flex-1 flex items-center justify-center p-8">
               <div className="max-w-md text-center space-y-4">
-                <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 border border-indigo-200/80 flex items-center justify-center text-indigo-600 shadow-xs">
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 border border-indigo-200/80 flex items-center justify-center text-indigo-600 shadow-sm">
                   <IconShield className="w-7 h-7" />
                 </div>
 

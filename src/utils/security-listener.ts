@@ -9,8 +9,11 @@
  * 5. Idempotent execution.
  */
 
+import { isObjectSafeFromPollution } from "./import-validator"
+
 export interface InterceptedPayloadEvent {
   platform: "chatgpt" | "claude" | "gemini"
+  chatId?: string
   url: string
   payload: any
   timestamp: number
@@ -26,6 +29,12 @@ export function createSecureWindowMessageHandler(
   return (e: MessageEvent) => {
     // 1. Source verification: MUST originate from the same window
     if (!e || e.source !== win) {
+      return
+    }
+
+    // 1b. Origin verification: reject cross-origin frames when origin metadata is present
+    const expectedOrigin = win.location?.origin
+    if (e.origin && expectedOrigin && expectedOrigin !== "null" && e.origin !== expectedOrigin) {
       return
     }
 
@@ -54,14 +63,16 @@ export function createSecureWindowMessageHandler(
       e.data.type === "CONTEXTBRIDGE_CONVERSATION_INTERCEPTED" &&
       typeof onConversationIntercepted === "function"
     ) {
-      const { platform, url, payload, timestamp } = e.data
+      const { platform, chatId, url, payload, timestamp } = e.data
       if (
         (platform === "chatgpt" || platform === "claude" || platform === "gemini") &&
         payload &&
-        typeof payload === "object"
+        typeof payload === "object" &&
+        isObjectSafeFromPollution(payload)
       ) {
         onConversationIntercepted({
           platform,
+          chatId: typeof chatId === "string" ? chatId : undefined,
           url: typeof url === "string" ? url : win.location.href,
           payload,
           timestamp: typeof timestamp === "number" ? timestamp : Date.now()

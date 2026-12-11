@@ -100,12 +100,18 @@ export default function IndexPopup() {
   const [saveTimeline, setSaveTimeline] = useState<SaveDecisionRecord[]>([])
 
   // Active Tab Info & Filter State
+  const [activeTabId, setActiveTabId] = useState<number | null>(null)
   const [activeTabInfo, setActiveTabInfo] = useState<{
     platform: PlatformId | "unknown"
     chatId: string
     isNewChat: boolean
   }>({ platform: "unknown", chatId: "new", isNewChat: true })
+  const [isTriggeringSweep, setIsTriggeringSweep] = useState(false)
   const [injectedRecords, setInjectedRecords] = useState<Record<string, InjectedRecord>>({})
+  const appVersion =
+    typeof chrome !== "undefined" && typeof chrome.runtime?.getManifest === "function"
+      ? chrome.runtime.getManifest().version || "0.0.1"
+      : "0.0.1"
 
   const contextDiagnostics = diagnoseContexts(
     contexts,
@@ -171,6 +177,7 @@ export default function IndexPopup() {
       // Query active tab for live diagnostics
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         const activeTab = tabs[0]
+        setActiveTabId(activeTab?.id ?? null)
         if (activeTab?.url) {
           try {
             const urlObj = new URL(activeTab.url)
@@ -187,7 +194,7 @@ export default function IndexPopup() {
               isNewChat: isGenericOrNewChatId(cId)
             })
 
-            if (activeTab.id) {
+            if (isInitial && activeTab.id) {
               chrome.tabs.sendMessage(activeTab.id, { type: "REQUEST_LIVE_DOM_SCRAPE" }, async (res) => {
                 if (!chrome.runtime.lastError && res?.success) {
                   if (res.chatId && !isGenericOrNewChatId(res.chatId)) {
@@ -323,7 +330,12 @@ export default function IndexPopup() {
   }
 
   const handleExportData = () => {
-    const blob = new Blob([JSON.stringify(contexts, null, 2)], { type: "application/json" })
+    const exportPayload = {
+      version: appVersion,
+      exportedAt: new Date().toISOString(),
+      contexts
+    }
+    const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" })
     const url = URL.createObjectURL(blob)
     const a = document.createElement("a")
     a.href = url
@@ -336,11 +348,27 @@ export default function IndexPopup() {
     setTimeout(() => setStatusMessage(""), 2500)
   }
 
-  const openDashboardTab = (chatId?: string) => {
-    chrome.tabs.create({ url: chrome.runtime.getURL("tabs/dashboard.html") })
+  const handleSyncActiveChat = () => {
+    if (!activeTabId || activeTabInfo.platform === "unknown" || activeTabInfo.isNewChat) return
+    setIsTriggeringSweep(true)
+    chrome.tabs.sendMessage(activeTabId, { type: "REQUEST_FULL_SWEEP" }, (res) => {
+      setIsTriggeringSweep(false)
+      if (!chrome.runtime.lastError && res?.success) {
+        setStatusMessage("Full chat sync started on active tab...")
+      } else {
+        setStatusMessage("Reload the AI tab once, then try syncing again.")
+      }
+      setTimeout(() => setStatusMessage(""), 3000)
+    })
   }
 
-  // Filtered contexts
+  const openDashboardTab = (chatId?: string) => {
+    const baseUrl = chrome.runtime.getURL("tabs/dashboard.html")
+    const targetUrl = chatId ? `${baseUrl}?chat=${encodeURIComponent(chatId)}` : baseUrl
+    chrome.tabs.create({ url: targetUrl })
+  }
+
+  // Filtered & sorted contexts (pinned first, then most recently updated — matching Dashboard)
   const filteredContexts = contexts
     .filter((c) => {
       if (platformFilter === "all") return true
@@ -351,16 +379,23 @@ export default function IndexPopup() {
       const q = searchQuery.toLowerCase()
       return (
         c.chatTitle.toLowerCase().includes(q) ||
-        (c.stateMemory.objective && c.stateMemory.objective.toLowerCase().includes(q)) ||
-        (c.stateMemory.currentWork && c.stateMemory.currentWork.toLowerCase().includes(q)) ||
-        c.sourcePlatform.toLowerCase().includes(q)
+        (c.stateMemory?.objective && c.stateMemory.objective.toLowerCase().includes(q)) ||
+        (c.stateMemory?.currentWork && c.stateMemory.currentWork.toLowerCase().includes(q)) ||
+        c.sourcePlatform.toLowerCase().includes(q) ||
+        c.turns?.some((t) => (t.text || "").toLowerCase().includes(q)) ||
+        c.rawCodeBlocks?.some((b) => (b.code || "").toLowerCase().includes(q))
       )
+    })
+    .sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1
+      if (!a.isPinned && b.isPinned) return 1
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
     })
 
   return (
     <div className="w-[410px] max-h-[540px] flex flex-col bg-slate-50 text-slate-800 font-sans select-none overflow-hidden border border-slate-200/90 shadow-2xl">
       {/* ===== Header ===== */}
-      <header className="bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 py-3 flex items-center justify-between shrink-0 shadow-2xs">
+      <header className="bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 py-3 flex items-center justify-between shrink-0 shadow-sm">
         <div className="flex items-center space-x-2.5">
           <img
             src={iconSrc}
@@ -368,24 +403,24 @@ export default function IndexPopup() {
             className="w-6 h-6 object-contain shrink-0"
           />
           <div>
-            <h1 className="text-xs font-extrabold text-slate-900 tracking-tight leading-none">
+            <h1 className="text-[13px] font-bold text-slate-900 tracking-tight leading-none">
               Context Bridge
             </h1>
-            <span className="text-[10px] text-slate-400 font-medium leading-none block mt-0.5">
+            <span className="text-[11px] text-slate-500 font-medium leading-none block mt-1">
               Cross-platform conversation sync
             </span>
           </div>
         </div>
 
         <div className="flex items-center space-x-2">
-          {/* Master ON/OFF Switch (Premium Hardware Segmented Control) */}
-          <div className="flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200/90 shadow-2xs">
+          {/* Master ON/OFF Switch (Hardware Segmented Control) */}
+          <div className="flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200/90 shadow-sm">
             <button
               type="button"
               onClick={() => !extensionEnabled && handleToggleEnabled()}
-              className={`flex items-center space-x-1 px-2.5 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+              className={`flex items-center space-x-1 px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer ${
                 extensionEnabled
-                  ? "bg-slate-900 text-white shadow-xs"
+                  ? "bg-slate-900 text-white shadow-sm"
                   : "text-slate-500 hover:text-slate-800"
               }`}
               title="Turn extension ON">
@@ -395,9 +430,9 @@ export default function IndexPopup() {
             <button
               type="button"
               onClick={() => extensionEnabled && handleToggleEnabled()}
-              className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+              className={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer ${
                 !extensionEnabled
-                  ? "bg-white text-slate-900 shadow-2xs border border-slate-200"
+                  ? "bg-white text-slate-900 shadow-sm border border-slate-200"
                   : "text-slate-500 hover:text-slate-800"
               }`}
               title="Turn extension OFF">
@@ -408,7 +443,7 @@ export default function IndexPopup() {
           <button
             type="button"
             onClick={() => openDashboardTab()}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-xs transition-all cursor-pointer shadow-xs hover:shadow"
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-semibold text-xs transition-all cursor-pointer shadow-sm hover:shadow"
             title="Open full-screen dashboard in a new tab">
             <span>Dashboard</span>
             <IconExternal className="w-3.5 h-3.5 text-slate-300" />
@@ -425,7 +460,7 @@ export default function IndexPopup() {
           <button
             type="button"
             onClick={handleToggleEnabled}
-            className="px-2.5 py-1 bg-white text-slate-900 font-bold rounded-lg text-[11px] hover:bg-slate-100 transition-colors cursor-pointer shadow-2xs">
+            className="px-2.5 py-1 bg-white text-slate-900 font-bold rounded-lg text-[11px] hover:bg-slate-100 transition-colors cursor-pointer shadow-sm">
             Turn ON
           </button>
         </div>
@@ -453,13 +488,13 @@ export default function IndexPopup() {
           onClick={() => setActiveTab("contexts")}
           className={`flex-1 py-1.5 px-3 rounded-lg transition-all flex items-center justify-center space-x-1.5 cursor-pointer ${
             activeTab === "contexts"
-              ? "bg-white text-slate-900 shadow-xs font-bold"
+              ? "bg-white text-slate-900 shadow-sm font-bold"
               : "text-slate-600 hover:text-slate-900 hover:bg-white/40"
           }`}>
           <span>Saved Chats</span>
           {contexts.length > 0 && (
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums leading-none ${
                 activeTab === "contexts"
                   ? "bg-indigo-50 text-indigo-700"
                   : "bg-slate-300/80 text-slate-700"
@@ -473,7 +508,7 @@ export default function IndexPopup() {
           onClick={() => setActiveTab("settings")}
           className={`flex-1 py-1.5 px-3 rounded-lg transition-all cursor-pointer text-center ${
             activeTab === "settings"
-              ? "bg-white text-slate-900 shadow-xs font-bold"
+              ? "bg-white text-slate-900 shadow-sm font-bold"
               : "text-slate-600 hover:text-slate-900 hover:bg-white/40"
           }`}>
           Settings
@@ -487,6 +522,27 @@ export default function IndexPopup() {
         {/* =================================================================== */}
         {activeTab === "contexts" && (
           <div className="space-y-2.5">
+            {/* Active AI Tab Full-History Sync Strip */}
+            {extensionEnabled && activeTabInfo.platform !== "unknown" && !activeTabInfo.isNewChat && activeTabId && (
+              <div className="bg-indigo-50/90 border border-indigo-200/80 rounded-xl px-3 py-2 flex items-center justify-between">
+                <div className="min-w-0 pr-2">
+                  <p className="text-[11px] font-semibold text-indigo-950 truncate capitalize">
+                    Active {activeTabInfo.platform === "chatgpt" ? "ChatGPT" : activeTabInfo.platform} thread
+                  </p>
+                  <p className="text-[10px] text-indigo-700/90 leading-tight">
+                    Capture all messages from start to finish
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSyncActiveChat}
+                  disabled={isTriggeringSweep}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-[11px] font-semibold transition-all cursor-pointer shadow-sm disabled:opacity-50 shrink-0">
+                  {isTriggeringSweep ? "Starting..." : "Sync Full Chat"}
+                </button>
+              </div>
+            )}
+
             {/* Search & Platform Filter Toolbar */}
             <div className="flex items-center space-x-1.5">
               <div className="relative flex-1">
@@ -494,8 +550,8 @@ export default function IndexPopup() {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search chats..."
-                  className="w-full bg-white border border-slate-200/90 rounded-xl px-3 py-1.5 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all shadow-2xs font-sans"
+                  placeholder="Search chats & messages..."
+                  className="w-full bg-white border border-slate-200/90 rounded-xl px-3 py-1.5 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition-all shadow-sm font-sans"
                 />
                 {searchQuery && (
                   <button
@@ -514,7 +570,7 @@ export default function IndexPopup() {
                     onClick={() => setPlatformFilter(plat)}
                     className={`px-2 py-1 text-[10px] font-bold rounded-lg uppercase transition-all cursor-pointer ${
                       platformFilter === plat
-                        ? "bg-white text-indigo-700 shadow-2xs border border-slate-200/80"
+                        ? "bg-white text-indigo-700 shadow-sm border border-slate-200/80"
                         : "text-slate-600 hover:text-slate-900"
                     }`}>
                     {plat === "chatgpt" ? "GPT" : plat}
@@ -527,9 +583,9 @@ export default function IndexPopup() {
                 type="button"
                 onClick={handleClearAll}
                 disabled={contexts.length === 0}
-                className={`px-2.5 py-1 text-[10px] font-bold rounded-xl border transition-all cursor-pointer shrink-0 shadow-2xs ${
+                className={`px-2.5 py-1 text-[10px] font-bold rounded-xl border transition-all cursor-pointer shrink-0 shadow-sm ${
                   contexts.length > 0
-                    ? "text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200/90 hover:shadow-xs active:scale-95"
+                    ? "text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200/90 hover:shadow active:scale-95"
                     : "text-slate-400 bg-slate-50 border-slate-200 cursor-not-allowed opacity-50"
                 }`}
                 title="Clear all saved conversations">
@@ -571,9 +627,9 @@ export default function IndexPopup() {
                   return (
                     <article
                       key={ctx.id}
-                      className="bg-white rounded-2xl border border-slate-200/80 hover:border-slate-300 shadow-2xs hover:shadow-xs transition-all p-3.5 space-y-2.5">
+                      className="bg-white rounded-2xl border border-slate-200/80 hover:border-slate-300 shadow-sm hover:shadow transition-all p-3.5 space-y-2.5">
                       {/* Card Header: Platform + Title + Age + Quick Actions */}
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center space-x-2 min-w-0">
                           <span
                             className={`px-2 py-0.5 rounded-md text-[10px] font-bold border shrink-0 ${platBadge.color}`}>
@@ -581,19 +637,19 @@ export default function IndexPopup() {
                           </span>
 
                           <h2
-                            className="text-xs font-bold text-slate-900 truncate max-w-[170px]"
+                            className="text-[12.5px] font-bold text-slate-900 truncate"
                             title={ctx.chatTitle}>
                             {ctx.chatTitle}
                           </h2>
                         </div>
 
-                        <div className="flex items-center space-x-1.5 text-[11px] text-slate-400 font-medium shrink-0">
+                        <div className="flex items-center space-x-1 text-[11px] text-slate-400 font-medium shrink-0">
                           {isPinned && (
-                            <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 inline-flex items-center">
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 inline-flex items-center">
                               <IconPin className="w-2.5 h-2.5 text-amber-600" filled={true} />
                             </span>
                           )}
-                          <span>{formatAge(ctx.updatedAt)}</span>
+                          <span className="tabular-nums">{formatAge(ctx.updatedAt)}</span>
                           <button
                             type="button"
                             onClick={() => handleTogglePin(ctx.id)}
@@ -615,7 +671,7 @@ export default function IndexPopup() {
 
                       {/* Conversation Snippet: Clean User & Assistant previews */}
                       {ctx.turns && ctx.turns.length > 0 && (
-                        <div className="bg-slate-50/80 border border-slate-200/60 rounded-xl p-2.5 text-xs space-y-1.5 font-sans">
+                        <div className="bg-slate-50/90 border border-slate-200/70 rounded-xl p-2.5 text-xs space-y-1.5 font-sans">
                           {(() => {
                             const userTurns = ctx.turns.filter((t) => t.role === "user")
                             const lastUser = userTurns[userTurns.length - 1]
@@ -626,18 +682,18 @@ export default function IndexPopup() {
                               <>
                                 {lastUser && (
                                   <div className="flex items-start space-x-1.5 min-w-0">
-                                    <span className="font-bold text-slate-700 shrink-0 text-[11px]">You:</span>
-                                    <p className="text-slate-800 text-[11px] line-clamp-1 leading-snug flex-1" title={lastUser.text}>
+                                    <span className="font-semibold text-slate-700 shrink-0 text-[11.5px]">You:</span>
+                                    <p className="text-slate-800 text-[11.5px] line-clamp-1 leading-snug flex-1" title={lastUser.text}>
                                       {lastUser.text}
                                     </p>
                                   </div>
                                 )}
                                 {lastAssistant && (
-                                  <div className="flex items-start space-x-1.5 min-w-0 pt-1 border-t border-slate-200/50">
-                                    <span className="font-bold text-indigo-600 shrink-0 text-[11px] capitalize">
+                                  <div className="flex items-start space-x-1.5 min-w-0 pt-1 border-t border-slate-200/60">
+                                    <span className="font-semibold text-indigo-600 shrink-0 text-[11.5px] capitalize">
                                       {platBadge.label}:
                                     </span>
-                                    <p className="text-slate-600 text-[11px] line-clamp-1 leading-snug flex-1" title={lastAssistant.text}>
+                                    <p className="text-slate-600 text-[11.5px] line-clamp-1 leading-snug flex-1" title={lastAssistant.text}>
                                       {lastAssistant.text}
                                     </p>
                                   </div>
@@ -648,18 +704,30 @@ export default function IndexPopup() {
                         </div>
                       )}
 
-                      {/* Card Action Bar (Bold, Premium & Tactile) */}
+                      {/* Card Action Bar */}
                       <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-xs">
-                        <span className="text-slate-500 font-semibold text-[11px]">
-                          {messageCount} {messageCount === 1 ? "message" : "messages"}
-                        </span>
+                        <div className="flex items-center space-x-1.5 min-w-0">
+                          <span className="text-slate-600 font-semibold text-[11px] tabular-nums">
+                            {messageCount} {messageCount === 1 ? "msg" : "msgs"}
+                          </span>
+                          {stats.codeBlockCount > 0 && (
+                            <span className="text-[10px] font-mono font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md tabular-nums">
+                              {stats.codeBlockCount} code
+                            </span>
+                          )}
+                          {ctx.completeness && ctx.completeness !== "complete" && (
+                            <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md">
+                              Partial
+                            </span>
+                          )}
+                        </div>
 
-                        <div className="flex items-center space-x-2">
-                          {/* Hero Action: Bold Premium Copy Button */}
+                        <div className="flex items-center space-x-1.5 shrink-0">
+                          {/* Hero Action: Copy Context Button */}
                           <button
                             type="button"
                             onClick={() => handleQuickCopyPrompt(ctx)}
-                            className={`px-3.5 py-1.5 rounded-xl font-bold text-xs transition-all cursor-pointer flex items-center space-x-1.5 active:scale-95 shadow-xs hover:shadow ${
+                            className={`px-3 py-1.5 rounded-xl font-semibold text-xs transition-all cursor-pointer flex items-center space-x-1.5 active:scale-95 shadow-sm hover:shadow ${
                               isCopied
                                 ? "bg-emerald-600 text-white"
                                 : "bg-indigo-600 hover:bg-indigo-700 text-white"
@@ -673,7 +741,7 @@ export default function IndexPopup() {
                             ) : (
                               <>
                                 <IconCopy className="w-3.5 h-3.5" />
-                                <span>Copy Context</span>
+                                <span>Copy</span>
                               </>
                             )}
                           </button>
@@ -703,7 +771,7 @@ export default function IndexPopup() {
         {activeTab === "settings" && (
           <div className="space-y-3">
             {/* Master Extension Power Status */}
-            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-4 flex items-center justify-between">
+            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 flex items-center justify-between">
               <div>
                 <div className="flex items-center space-x-2">
                   <h2 className="text-xs font-bold text-slate-900">
@@ -746,7 +814,7 @@ export default function IndexPopup() {
             </div>
 
             {/* Retention Selector */}
-            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-4 space-y-2.5">
+            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 space-y-2.5">
               <h2 className="text-xs font-bold text-slate-900">Keep Inactive Chats For</h2>
               <div className="grid grid-cols-4 gap-2">
                 {[
@@ -758,10 +826,15 @@ export default function IndexPopup() {
                   <button
                     key={opt.hours}
                     type="button"
-                    onClick={() => setAutoExpiryHours(opt.hours)}
+                    onClick={async () => {
+                      setAutoExpiryHours(opt.hours)
+                      await saveSettings({ autoExpiryHours: opt.hours })
+                      setStatusMessage(`Chat retention set to ${opt.label}`)
+                      setTimeout(() => setStatusMessage(""), 2200)
+                    }}
                     className={`py-1.5 text-xs font-semibold rounded-xl border text-center transition-all cursor-pointer ${
                       autoExpiryHours === opt.hours
-                        ? "bg-indigo-50 border-indigo-400 text-indigo-700 shadow-2xs font-bold"
+                        ? "bg-indigo-50 border-indigo-400 text-indigo-700 shadow-sm font-bold"
                         : "bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900"
                     }`}>
                     {opt.label}
@@ -771,7 +844,7 @@ export default function IndexPopup() {
             </div>
 
             {/* Data Management Actions */}
-            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-4 space-y-3">
+            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 space-y-3">
               <h2 className="text-xs font-bold text-slate-900">Data & Backup</h2>
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 All data is stored 100% locally on your computer. You can export a backup (.json) anytime.
@@ -788,7 +861,7 @@ export default function IndexPopup() {
             </div>
 
             {/* Collapsible Diagnostics & Developer Tools */}
-            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-4 space-y-2.5">
+            <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 space-y-2.5">
               <div
                 onClick={() => setShowDevDiagnostics(!showDevDiagnostics)}
                 className="flex items-center justify-between cursor-pointer select-none">
@@ -850,9 +923,9 @@ export default function IndexPopup() {
       </main>
 
       {/* ===== Footer ===== */}
-      <footer className="bg-white/90 border-t border-slate-200/80 px-4 py-2.5 flex items-center justify-between text-[11px] text-slate-400 font-sans shrink-0">
+      <footer className="bg-white/90 border-t border-slate-200/80 px-4 py-2.5 flex items-center justify-between text-[11px] text-slate-500 font-sans shrink-0">
         <span>Context Bridge {extensionEnabled ? "Active" : "OFF"}</span>
-        <span>v1.0.0</span>
+        <span className="font-mono tabular-nums">v{appVersion}</span>
       </footer>
     </div>
   )

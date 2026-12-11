@@ -37,16 +37,16 @@ export const RATE_LIMIT_PATTERNS = [
 ]
 
 export const UI_PLACEHOLDER_PATTERNS = [
-  /message collapsed/i,
-  /collapsed message/i,
-  /copy code/i,
-  /regenerate response/i,
-  /regenerate/i,
-  /view code/i,
-  /show more/i,
-  /expand message/i,
-  /collapse message/i,
-  /retry/i
+  /^\s*message collapsed\.?\s*$/i,
+  /^\s*collapsed message\.?\s*$/i,
+  /^\s*copy code\.?\s*$/i,
+  /^\s*regenerate response\.?\s*$/i,
+  /^\s*regenerate\.?\s*$/i,
+  /^\s*view code\.?\s*$/i,
+  /^\s*show more\.?\s*$/i,
+  /^\s*expand message\.?\s*$/i,
+  /^\s*collapse message\.?\s*$/i,
+  /^\s*retry\.?\s*$/i
 ]
 
 /**
@@ -377,18 +377,23 @@ export function deduplicateCodeBlocks(codeBlocks: VerbatimCodeBlock[]): Verbatim
     let isDuplicate = false
     for (let i = 0; i < result.length; i++) {
       const existingTrimmed = result[i].code.trim()
-      if (existingTrimmed === trimmed) {
+      const existingLang = (result[i].language || "text").trim().toLowerCase()
+      const blockLang = (block.language || "text").trim().toLowerCase()
+      if (existingTrimmed === trimmed && existingLang === blockLang) {
         isDuplicate = true
         break
       }
-      if (existingTrimmed.includes(trimmed)) {
-        isDuplicate = true
-        break
-      }
-      if (trimmed.includes(existingTrimmed)) {
-        result[i] = block
-        isDuplicate = true
-        break
+      // Substring collapsing only applies within the SAME turn to remove DOM wrapper duplicates
+      if (result[i].turnIndex === block.turnIndex) {
+        if (existingTrimmed.includes(trimmed)) {
+          isDuplicate = true
+          break
+        }
+        if (trimmed.includes(existingTrimmed)) {
+          result[i] = block
+          isDuplicate = true
+          break
+        }
       }
     }
 
@@ -585,9 +590,19 @@ export function appendUniqueTurnById(
   if (!existingTurns || existingTurns.length === 0) return [newTurn]
   if (!newTurn) return existingTurns
 
+  const isFallbackTurnId = (t: MessageTurn): boolean => {
+    if (!t.id) return true
+    if (t.idSourceAttr === "chat-scoped-fallback") return true
+    return t.id.includes(":") || /^(?:cw-turn-|turn-|hist-|bench-turn-|active-chat)/i.test(t.id)
+  }
+
   const isSameTurn = (a: MessageTurn, b: MessageTurn): boolean => {
     if (a.id && b.id && a.id === b.id) return true
     if (a.role !== b.role) return false
+    // When both turns carry distinct verified server IDs, never collapse identical short texts (e.g. "yes" at turn 4 vs turn 42)
+    if (a.id && b.id && !isFallbackTurnId(a) && !isFallbackTurnId(b)) {
+      return false
+    }
     const aText = stripInjectedContext(a.text || "").trim()
     const bText = stripInjectedContext(b.text || "").trim()
     return aText === bText && aText.length > 0
@@ -618,14 +633,25 @@ export function appendUniqueTurnById(
  */
 export function mergeTurnsForSameChat(
   existingTurns: MessageTurn[],
-  incomingTurns: MessageTurn[]
+  incomingTurns: MessageTurn[],
+  hintDirection?: "prepend" | "append"
 ): MessageTurn[] {
   if (!existingTurns || existingTurns.length === 0) return incomingTurns || []
   if (!incomingTurns || incomingTurns.length === 0) return existingTurns || []
 
+  const isFallbackTurnId = (t: MessageTurn): boolean => {
+    if (!t.id) return true
+    if (t.idSourceAttr === "chat-scoped-fallback") return true
+    return t.id.includes(":") || /^(?:cw-turn-|turn-|hist-|bench-turn-|active-chat)/i.test(t.id)
+  }
+
   const isSameTurn = (a: MessageTurn, b: MessageTurn): boolean => {
     if (a.id && b.id && a.id === b.id) return true
     if (a.role !== b.role) return false
+    // When both turns carry distinct verified server IDs, never collapse identical short texts (e.g. "yes" at turn 4 vs turn 42)
+    if (a.id && b.id && !isFallbackTurnId(a) && !isFallbackTurnId(b)) {
+      return false
+    }
     const aText = stripInjectedContext(a.text || "").trim()
     const bText = stripInjectedContext(b.text || "").trim()
     return aText === bText && aText.length > 0
@@ -651,17 +677,25 @@ export function mergeTurnsForSameChat(
       return incomingTurns
     }
 
-    // If both belong to the same verified chatId, they are non-overlapping ranges (e.g. earlier stored turns + later DOM turns)
-    if (firstEx?.chatId && firstInc?.chatId && firstEx.chatId === firstInc.chatId) {
-      const unseenIncoming = incomingTurns.filter((inc) => !existingTurns.some((ex) => isSameTurn(inc, ex)))
-      return [...existingTurns, ...unseenIncoming]
+    const unseenIncoming = incomingTurns.filter((inc) => !existingTurns.some((ex) => isSameTurn(inc, ex)))
+    const hasEarlierTimestamp =
+      typeof firstInc?.timestamp === "number" &&
+      typeof firstEx?.timestamp === "number" &&
+      firstInc.timestamp > 0 &&
+      firstEx.timestamp > 0 &&
+      firstInc.timestamp < firstEx.timestamp
+    const shouldPrepend = hintDirection === "prepend" || (hintDirection !== "append" && hasEarlierTimestamp)
+
+    // If both belong to the same verified chatId (or caller explicitly indicated scroll direction),
+    // merge chronologically without losing either window
+    if ((firstEx?.chatId && firstInc?.chatId && firstEx.chatId === firstInc.chatId) || hintDirection) {
+      return shouldPrepend ? [...unseenIncoming, ...existingTurns] : [...existingTurns, ...unseenIncoming]
     }
 
     // If incoming turns are a smaller partial capture (e.g. 5 visible turns vs 20 stored turns),
-    // preserve existing stored history and append any unseen turns.
+    // preserve existing stored history and combine cleanly.
     if (existingTurns.length > incomingTurns.length) {
-      const unseenIncoming = incomingTurns.filter((inc) => !existingTurns.some((ex) => isSameTurn(inc, ex)))
-      return [...existingTurns, ...unseenIncoming]
+      return shouldPrepend ? [...unseenIncoming, ...existingTurns] : [...existingTurns, ...unseenIncoming]
     }
 
     // If incoming has equal or more turns and starts with a different initial conversation prompt,
@@ -690,15 +724,18 @@ export function mergeTurnsForSameChat(
     return [...existingTurns, ...unseenIncoming]
   }
 
-  // 1. Any incoming turns before the first overlap point represent EARLIER turns
-  // (e.g. user navigated up to reveal earlier history).
-  // These must be PREPENDED before existingTurns[firstExMatchIdx].
-  const prependedEarlierTurns = incomingTurns.slice(0, firstIncMatchIdx)
+  // 1. Any incoming turns before the first overlap point represent turns immediately
+  // preceding existingTurns[firstExMatchIdx]. Keep any existing turns before firstExMatchIdx first,
+  // and place unseen prepended turns right before existingTurns[firstExMatchIdx].
+  const earlierExisting = existingTurns.slice(0, firstExMatchIdx)
+  const prependedEarlierTurns = incomingTurns
+    .slice(0, firstIncMatchIdx)
+    .filter((inc) => !earlierExisting.some((ex) => isSameTurn(inc, ex)))
 
-  // 2. Start result with prepended earlier turns + existing turns up to firstExMatchIdx
+  // 2. Start result with existing turns before overlap + deduplicated bridging turns
   const merged: MessageTurn[] = [
-    ...prependedEarlierTurns,
-    ...existingTurns.slice(0, firstExMatchIdx)
+    ...earlierExisting,
+    ...prependedEarlierTurns
   ]
 
   // 3. Step through incoming turns from the overlap point
@@ -707,29 +744,42 @@ export function mergeTurnsForSameChat(
   for (let i = firstIncMatchIdx; i < incomingTurns.length; i++) {
     const inc = incomingTurns[i]
     const incClean = stripInjectedContext(inc.text || "").trim()
-    if (!incClean && (!inc.codeBlocks || inc.codeBlocks.length === 0)) continue
+    if (!incClean && (!inc.codeBlocks || inc.codeBlocks.length === 0) && (!inc.attachments || inc.attachments.length === 0)) continue
 
     const matchIdx = existingTurns.findIndex((ex, idx) => idx >= exPointer && isSameTurn(inc, ex))
     if (matchIdx !== -1) {
       while (exPointer < matchIdx) {
-        merged.push(existingTurns[exPointer])
+        const skippedEx = existingTurns[exPointer]
+        // Self-healing sequence guard: if skippedEx actually appears later in incomingTurns,
+        // defer it so incomingTurns places it in its verified chronological slot without duplication.
+        const appearsLaterInIncoming = incomingTurns
+          .slice(i + 1)
+          .some((laterInc) => isSameTurn(laterInc, skippedEx))
+        if (!appearsLaterInIncoming && !merged.some((m) => isSameTurn(m, skippedEx))) {
+          merged.push(skippedEx)
+        }
         exPointer++
       }
       const existing = existingTurns[matchIdx]
-      merged.push({
-        ...existing,
-        ...inc,
-        codeBlocks: inc.codeBlocks && inc.codeBlocks.length > 0 ? inc.codeBlocks : existing.codeBlocks
-      })
+      if (!merged.some((m) => isSameTurn(m, inc))) {
+        merged.push({
+          ...existing,
+          ...inc,
+          codeBlocks: inc.codeBlocks && inc.codeBlocks.length > 0 ? inc.codeBlocks : existing.codeBlocks
+        })
+      }
       exPointer = matchIdx + 1
-    } else {
+    } else if (!merged.some((m) => isSameTurn(m, inc))) {
       merged.push(inc)
     }
   }
 
   // 4. Append any remaining existing turns that were beyond incoming's visible window
   while (exPointer < existingTurns.length) {
-    merged.push(existingTurns[exPointer])
+    const tailEx = existingTurns[exPointer]
+    if (!merged.some((m) => isSameTurn(m, tailEx))) {
+      merged.push(tailEx)
+    }
     exPointer++
   }
 
@@ -780,8 +830,12 @@ export function buildLocalStateMemory(
   const goal = extractGoal(turns, chatTitle)
   const formattedExchanges = formatCompactLastExchanges(turns, mode)
 
-  const maxSnippets = mode === "compact" ? 1 : mode === "full" ? 8 : 3
-  const snippets = (rawCodeBlocks || []).slice(-maxSnippets)
+  const snippets =
+    mode === "compact"
+      ? (rawCodeBlocks || []).slice(-1)
+      : mode === "complete"
+      ? rawCodeBlocks || []
+      : (rawCodeBlocks || []).slice(-(mode === "full" ? 8 : 3))
 
   const codeChars = snippets.reduce((acc, s) => acc + s.code.length, 0)
   const tokenEstimate = Math.ceil((goal.length + formattedExchanges.length + codeChars) / 4)
@@ -849,6 +903,37 @@ export function prepareAiTranscript(
     aiTranscript: cleaned,
     placeholderCount
   }
+}
+
+/**
+ * Builds a position-independent fallback turn ID anchored on chatId, role, current text, and preceding turn text
+ * so repeated identical short prompts (e.g. "continue") across virtualized scroll windows do not collide.
+ */
+export function buildStableTurnFallbackId(
+  chatId: string,
+  role: "user" | "assistant",
+  textOrCode: string,
+  prevTextOrCode: string = "",
+  seenCounter?: Map<string, number>
+): string {
+  const hashStr = (s: string): string => {
+    let h = 0
+    for (let i = 0; i < s.length; i++) {
+      h = (h << 5) - h + s.charCodeAt(i)
+      h |= 0
+    }
+    return Math.abs(h).toString(36)
+  }
+
+  const curHash = hashStr(textOrCode.slice(0, 500))
+  const baseKey = prevTextOrCode
+    ? `${role}:${curHash}:${hashStr(prevTextOrCode.slice(0, 200))}`
+    : `${role}:${curHash}`
+  const occ = seenCounter ? seenCounter.get(baseKey) || 0 : 0
+  if (seenCounter) {
+    seenCounter.set(baseKey, occ + 1)
+  }
+  return `${chatId}:${baseKey}:${occ}`
 }
 
 /**
